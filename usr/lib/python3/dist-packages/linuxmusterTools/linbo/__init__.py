@@ -8,6 +8,7 @@ from .runs import *
 from .boot_logs import *
 from .changes import *
 from .dhcp import *
+from .driver_status import *
 from .drivers import *
 from .grub  import *
 from .grub_generator import *
