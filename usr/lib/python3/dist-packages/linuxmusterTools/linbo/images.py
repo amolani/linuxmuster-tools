@@ -498,6 +498,11 @@ class LinboImageGroup:
         if self.base is None:
             raise RuntimeError(f"Cannot rename image group {self.name}: {self.error}")
 
+        # Before any file moves: refuses the rename if the driver profiles
+        # assigned to this image could not follow it.
+        old_name = self.name
+        drivers_from = self.windows_drivers.prepare_rename(new_name)
+
         for timestamp, backup in self.backups.items():
             backup.rename(new_name)
 
@@ -529,6 +534,12 @@ class LinboImageGroup:
             self.diff_image.path = self.path
             self.diff_image._torrent_create()
 
+        # Last: the image is complete under its new name, so a failure here
+        # only leaves the driver assignments to be redone.
+        if drivers_from is not None:
+            self.windows_drivers.finish_rename(drivers_from)
+        self.windows_drivers.remove_stale_driverpostsync(old_name)
+
     def delete(self):
         """
         Delete the whole image directory: basic image, all backups, diff
@@ -545,16 +556,18 @@ class LinboImageGroup:
             if image:
                 image.delete()
 
-        if self.base:
-            return
+        if not self.base:
+            # Fallback if the dir is "broken"
+            # Never follow a symlink out of LINBO_PATH.
+            root = Path(LINBO_PATH).resolve()
+            path = Path(self.path)
+            if path.is_symlink() or path.resolve() == root or not path.resolve().is_relative_to(root):
+                raise RuntimeError(f"Refusing to remove {self.path}: not a directory below {LINBO_PATH}")
+            shutil.rmtree(path)
 
-        # Fallback if the dir is "broken"
-        # Never follow a symlink out of LINBO_PATH.
-        root = Path(LINBO_PATH).resolve()
-        path = Path(self.path)
-        if path.is_symlink() or path.resolve() == root or not path.resolve().is_relative_to(root):
-            raise RuntimeError(f"Refusing to remove {self.path}: not a directory below {LINBO_PATH}")
-        shutil.rmtree(path)
+        # Profiles keep their driver files; only the link to the deleted
+        # image goes, so a later image of the same name does not inherit it.
+        self.windows_drivers.forget_assignments()
 
     def to_dict(self):
         if self.base is None:
@@ -713,8 +726,12 @@ class LinboImageManager:
                 self.groups[group].load()
             else:
                 # Then delete the whole group
-                self.groups[group].delete()
-                del self.groups[group]
+                try:
+                    self.groups[group].delete()
+                finally:
+                    # Also after a DriverAssignmentError: the image is gone.
+                    if not os.path.lexists(self.groups[group].path):
+                        del self.groups[group]
 
     def rename(self, group, new_name):
         """
@@ -727,9 +744,14 @@ class LinboImageManager:
         """
 
         if group in self.groups:
-            self.groups[group].rename(new_name)
-            self.groups[new_name] = self._new_group(new_name)
-            del self.groups[group]
+            image_group = self.groups[group]
+            try:
+                image_group.rename(new_name)
+            finally:
+                # Also after a DriverAssignmentError: the image has moved.
+                if image_group.name != group:
+                    self.groups[new_name] = self._new_group(new_name)
+                    del self.groups[group]
 
     def duplicate(self, group, new_name):
         """
@@ -752,15 +774,26 @@ class LinboImageManager:
             # A torrent embeds the file name it describes and the hash file
             # describes that torrent: copying them under a new name would only
             # produce two files that lie. They are left out, and the rename()
-            # below rebuilds them. 'backups' is returned as a set: shutil
-            # matches names with `in`, and a bare string would also swallow
-            # every one of its substrings.
+            # below rebuilds them. A driver profile is assigned to one image,
+            # so the copy gets no drivers: the dispatcher tools wrote for the
+            # source stays behind, one written by hand is copied like a
+            # postsync. 'backups' is returned as a set: shutil matches names
+            # with `in`, and a bare string would also swallow every one of its
+            # substrings.
+            def ignore(src, names):
+                return {'backups'} | {
+                    name for name in names
+                    if name.endswith(('.torrent', '.hash'))
+                    or (
+                        name.endswith('.driverpostsync')
+                        and _WindowsDrivers.owns_driverpostsync(os.path.join(src, name))
+                    )
+                }
+
             shutil.copytree(
                 os.path.join(LINBO_PATH, group),
                 os.path.join(LINBO_PATH, new_name),
-                ignore=lambda src, names: {'backups'} | {
-                    name for name in names if name.endswith(('.torrent', '.hash'))
-                },
+                ignore=ignore,
             )
 
             old_prefix = f'{group}.'

@@ -26,6 +26,7 @@ from ..lmnfile import LMNFile
 
 
 __all__ = [
+    "DriverAssignmentError",
     "DriverProfileExistsError",
     "LinboDriverManager",
 ]
@@ -68,6 +69,15 @@ class DriverProfileExistsError(FileExistsError):
     def __init__(self, profile):
         super().__init__(f"Driver profile already exists: {profile}")
         self.profile = profile
+
+
+class DriverAssignmentError(OSError):
+    """Raised when an image was renamed or deleted, but its driver
+    assignments could not follow.
+
+    The image operation itself has happened and is not undone. The message
+    names the profiles that still have to be assigned or unassigned.
+    """
 
 
 def _validated_profile_name(name):
@@ -599,6 +609,176 @@ class WindowsDrivers:
                     os.unlink(temporary)
                 except FileNotFoundError:
                     pass
+
+    @classmethod
+    def owns_driverpostsync(cls, path):
+        """Return whether ``path`` is an existing hook written by this module.
+
+        A hook written by hand, or anything that is not a regular file,
+        belongs to the administrator.
+        """
+
+        try:
+            return cls._validate_driverpostsync_target(Path(path)) is not None
+        except (OSError, ValueError):
+            return False
+
+    def _assigned_profiles(self, image):
+        """Return the valid profiles whose assignment names ``image``.
+
+        A profile whose image.conf cannot be read is skipped: it deploys
+        nothing, and listings report it.
+        """
+
+        assigned = []
+        for profile in self.driver_manager.list_profiles():
+            try:
+                if self._read_profile_assignment(profile) == image:
+                    assigned.append(profile)
+            except (OSError, ValueError) as error:
+                logger.warning(
+                    "Ignoring the assignment of driver profile %s: %s",
+                    profile["name"],
+                    error,
+                )
+        return assigned
+
+    def prepare_rename(self, new_name):
+        """Check, before this image is renamed, that its driver assignments
+        can follow the new name.
+
+        Return the current image name if profiles are assigned to it, and
+        None otherwise; then the rename does not touch /srv/linbo/drivers at
+        all. A rename to the same name, which duplicate() does, never
+        touches it either. Nothing is changed here. Raise RuntimeError if
+        the assignments could not follow, so the image is not renamed.
+        """
+
+        old_name = self.image_group.name
+        if new_name == old_name or not os.path.lexists(self.driver_manager.base):
+            return None
+
+        try:
+            if not self._assigned_profiles(old_name):
+                return None
+            _validated_driver_image(new_name)
+            self._validate_driverpostsync_target(
+                Path(self.image_group.path) / f"{new_name}.driverpostsync"
+            )
+        except (OSError, ValueError) as error:
+            raise RuntimeError(
+                f"Cannot rename image {old_name}: its driver profiles cannot "
+                f"follow the new name ({error})."
+            ) from error
+
+        # The dispatcher of the renamed image is rendered from every profile,
+        # as for any assignment: one that cannot be read would stop it after
+        # the files have moved.
+        for candidate in sorted(self.driver_manager.base.iterdir()):
+            if candidate.name.startswith("."):
+                continue
+            try:
+                self.driver_manager.get_profile(candidate.name)
+            except (OSError, ValueError, ConfigObjError) as error:
+                raise RuntimeError(
+                    f"Cannot rename image {old_name}: driver profile "
+                    f"{candidate.name} cannot be read ({error}). Repair or "
+                    "delete it first."
+                ) from error
+        try:
+            self.get_profiles()
+        except (OSError, ValueError, ConfigObjError) as error:
+            raise RuntimeError(
+                f"Cannot rename image {old_name}: {error}"
+            ) from error
+        return old_name
+
+    def finish_rename(self, old_name):
+        """Move the driver metadata of a renamed image to its new name.
+
+        Called after the image directory has moved, with the name
+        prepare_rename() returned: every profile assigned to ``old_name`` is
+        assigned to the new name and the dispatcher is published under the
+        new name. Raise DriverAssignmentError if that fails; the rename
+        stays.
+        """
+
+        new_name = self.image_group.name
+        pending = []
+        try:
+            with self.driver_manager._mutation():
+                profiles = self._assigned_profiles(old_name)
+                pending = [profile["name"] for profile in profiles]
+                for profile in profiles:
+                    self._write_profile_assignment(
+                        self.driver_manager,
+                        profile,
+                        new_name,
+                    )
+                    pending.remove(profile["name"])
+                self._regenerate_driverpostsync()
+        except Exception as error:
+            if pending:
+                todo = f"Assign {', '.join(pending)} to {new_name} again."
+            else:
+                todo = (
+                    f"Assign one of its driver profiles to {new_name} again "
+                    "to publish its dispatcher."
+                )
+            raise DriverAssignmentError(
+                f"Image {old_name} was renamed to {new_name}, but its driver "
+                f"assignments could not follow ({error}). {todo}"
+            ) from error
+
+    def remove_stale_driverpostsync(self, old_name):
+        """Remove the dispatcher this module wrote under a previous name of
+        this image.
+
+        Clients source the dispatcher by the image name, so none runs it
+        after a rename. A hook written by hand stays. Failing to remove it
+        only leaves a file nobody runs, so that is logged, not raised.
+        """
+
+        if old_name == self.image_group.name:
+            return
+        hook = Path(self.image_group.path) / f"{old_name}.driverpostsync"
+        if not self.owns_driverpostsync(hook):
+            return
+        try:
+            hook.unlink()
+        except OSError as error:
+            logger.warning("Cannot remove stale driverpostsync %s: %s", hook, error)
+
+    def forget_assignments(self):
+        """Remove every assignment to this image after it was deleted.
+
+        The profiles and their driver files stay. Return the names of the
+        profiles that were assigned. Raise DriverAssignmentError if an
+        assignment could not be removed; the image stays deleted.
+        """
+
+        image = self.image_group.name
+        if not os.path.lexists(self.driver_manager.base):
+            return []
+        pending = None
+        try:
+            with self.driver_manager._mutation():
+                profiles = self._assigned_profiles(image)
+                pending = [profile["name"] for profile in profiles]
+                for profile in profiles:
+                    self._write_profile_assignment(
+                        self.driver_manager,
+                        profile,
+                        None,
+                    )
+                    pending.remove(profile["name"])
+        except Exception as error:
+            names = ", ".join(pending) if pending else "the driver profiles assigned to it"
+            raise DriverAssignmentError(
+                f"Image {image} was deleted, but driver profiles are still "
+                f"assigned to it ({error}). Unassign {names}."
+            ) from error
+        return [profile["name"] for profile in profiles]
 
     def _driverpostsync_path(self):
         """Return this image group's driverpostsync hook path."""
