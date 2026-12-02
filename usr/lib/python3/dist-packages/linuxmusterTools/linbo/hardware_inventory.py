@@ -103,6 +103,16 @@ def _read_hwinfo(path: Path) -> str:
     return content.decode("utf-8", errors="replace")
 
 
+def client_file_hostname(school: str, hostname: str) -> str:
+    """Return the name that starts the files a client uploads to the log
+    directory: outside the default school it carries the school as prefix.
+    """
+
+    if school != DEFAULT_SCHOOL:
+        return f"{school}-{hostname}"
+    return hostname
+
+
 class LinboHardwareInventoryManager:
     """List and read school-scoped LINBO hardware inventories."""
 
@@ -122,9 +132,7 @@ class LinboHardwareInventoryManager:
         if not name_checker.check_host_name(hostname):
             raise ValueError(f"Invalid hostname: {hostname}")
 
-        inventory_hostname = hostname
-        if self.school != DEFAULT_SCHOOL:
-            inventory_hostname = f"{self.school}-{hostname}"
+        inventory_hostname = client_file_hostname(self.school, hostname)
         return self.hwinfo_dir / f"{inventory_hostname}_hwinfo.gz"
 
     def _read_client(self, client: Mapping[str, Any]) -> dict[str, Any] | None:
