@@ -28,6 +28,8 @@ from ..lmnfile import LMNFile
 __all__ = [
     "DriverProfileExistsError",
     "LinboDriverManager",
+    "profile_matches",
+    "suggest_match",
 ]
 
 
@@ -50,6 +52,7 @@ DRIVERPOSTSYNC_LEGACY_HEADER = (
 )
 
 _MATCH_VALUE = re.compile(r"^[a-zA-Z0-9 .,()/_+-]+$")
+_LENOVO_MACHINE_TYPE_MODEL = re.compile(r"^[0-9A-Z]{10}$")
 _WINDOWS_RESERVED_STEMS = frozenset(
     {
         "aux",
@@ -130,6 +133,48 @@ def _validated_match(vendor, product):
             raise ValueError(f"{field} contains unsupported characters.")
         result[field] = normalized
     return result
+
+
+def _client_dmi_value(value):
+    """Normalize a client DMI string like linbo_driverpostsync does."""
+
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\r", "").replace("\n", "").strip(" \t\v\f")
+
+
+def profile_matches(match, vendor, product):
+    """Return whether a profile's match selects a client with this DMI.
+
+    Mirrors the comparison ``linbo_driverpostsync`` runs on the client: the
+    vendor is equal or ``*``, and the product contains the configured value
+    or is ``*``. Both comparisons are case-sensitive.
+    """
+
+    client_vendor = _client_dmi_value(vendor)
+    client_product = _client_dmi_value(product)
+    if match["vendor"] != "*" and match["vendor"] != client_vendor:
+        return False
+    return match["product"] == "*" or match["product"] in client_product
+
+
+def suggest_match(dmi):
+    """Suggest a profile match from one client's inventory DMI.
+
+    The client's vendor and product are taken as they are, except for Lenovo:
+    there the product is the machine type model (e.g. ``21L4S00P00``), which
+    differs per configuration. Its first four characters, the machine type,
+    match every configuration of the model as a product substring.
+    """
+
+    dmi = dmi or {}
+    vendor = _client_dmi_value(dmi.get("vendor"))
+    product = _client_dmi_value(dmi.get("product"))
+    if not vendor or not product:
+        raise ValueError("The hardware inventory has no DMI vendor and product.")
+    if vendor.upper() == "LENOVO" and _LENOVO_MACHINE_TYPE_MODEL.fullmatch(product):
+        product = product[:4]
+    return _validated_match(vendor, product)
 
 
 @contextmanager

@@ -367,6 +367,20 @@ match exactly and `product` must occur in the client's DMI product name. An
 explicit `*` can be used as a wildcard. A short product such as `21L4` can
 therefore cover multiple variants of the same hardware class.
 
+`profile_matches()` applies these semantics in Python, for example to show
+which profile a client of the hardware inventory gets. `suggest_match()`
+derives a match from one client's inventory DMI; for Lenovo it shortens the
+machine type model (e.g. `21L4S00P00`) to the machine type (`21L4`), which
+matches every configuration of the model:
+
+```python
+from linuxmusterTools.linbo import profile_matches, suggest_match
+
+match = suggest_match({"vendor": "LENOVO", "product": "21L4S00P00"})
+# {"vendor": "LENOVO", "product": "21L4"}
+profile_matches(match, "LENOVO", "21L4S01X00")  # True
+```
+
 ```python
 from linuxmusterTools.linbo import LinboDriverManager
 
