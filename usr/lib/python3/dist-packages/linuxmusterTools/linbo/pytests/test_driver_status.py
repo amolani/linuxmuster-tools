@@ -6,14 +6,18 @@ import linuxmusterTools.linbo as linbo_package
 import linuxmusterTools.linbo.driver_status as status_module
 from linuxmusterTools.linbo.driver_status import (
     LinboDriverStatusManager,
+    parse_driver_install_line,
     parse_driver_status_line,
 )
 
 
-# As written by linbo_driverpostsync's report_status() in linuxmuster-linbo7
-# (tests/shell/test_linbo_driverpostsync.sh).
-STAGED = "202612021430 drivers: win11 format=1 result=staged profiles=lenovo-21l4,hp-840 inf=12 install=task rc=0"
-CLEANUP = "202612021430 drivers: win11 format=1 result=cleanup profiles=- inf=0 install=- rc=0"
+# As written by linbo_driverpostsync's report_status() and by
+# linbo_driverresult in linuxmuster-linbo7 (tests/shell/).
+STAGED = "202612021430 drivers: win11 format=1 result=staged profiles=lenovo-21l4,hp-840 inf=12 install=task rc=0 token=0123456789abcdef"
+CLEANUP = "202612021430 drivers: win11 format=1 result=cleanup profiles=- inf=0 install=- rc=0 token=-"
+# As written by LINBO before linbo_driverresult existed.
+STAGED_WITHOUT_TOKEN = "202612021430 drivers: win11 format=1 result=staged profiles=lenovo-21l4 inf=12 install=task rc=0"
+INSTALLED = "202612031015 install: win11 format=1 token=0123456789abcdef result=installed rc=0"
 
 
 def use_devices(monkeypatch, records):
@@ -40,14 +44,21 @@ def write(directory, name, *lines):
 
 
 def line(timestamp="202612021430", image="win11", **fields):
-    values = {"format": "1", "result": "staged", "profiles": "hp-840", "inf": "3", "install": "task", "rc": "0"}
+    values = {"format": "1", "result": "staged", "profiles": "hp-840", "inf": "3", "install": "task", "rc": "0", "token": "abc123"}
     values.update(fields)
     return f"{timestamp} drivers: {image} " + " ".join(f"{k}={v}" for k, v in values.items() if v is not None)
+
+
+def install_line(timestamp="202612031015", image="win11", **fields):
+    values = {"format": "1", "token": "abc123", "result": "installed", "rc": "0"}
+    values.update(fields)
+    return f"{timestamp} install: {image} " + " ".join(f"{k}={v}" for k, v in values.items() if v is not None)
 
 
 def test_exported_from_the_linbo_package():
     assert linbo_package.LinboDriverStatusManager is LinboDriverStatusManager
     assert linbo_package.parse_driver_status_line is parse_driver_status_line
+    assert linbo_package.parse_driver_install_line is parse_driver_install_line
 
 
 # --- parse_driver_status_line ---------------------------------------------
@@ -61,6 +72,7 @@ def test_parses_the_line_linbo_writes():
         "infCount": 12,
         "install": "task",
         "rc": 0,
+        "token": "0123456789abcdef",
         "timestamp": "202612021430",
     }
 
@@ -71,6 +83,13 @@ def test_parses_the_line_of_an_early_exit():
     assert entry["result"] == "cleanup"
     assert entry["profiles"] == []
     assert entry["install"] is None
+    assert entry["token"] is None
+
+
+def test_parses_lines_of_linbo_without_token():
+    entry = parse_driver_status_line(STAGED_WITHOUT_TOKEN)
+
+    assert entry is not None and entry["token"] is None
 
 
 def test_ignores_fields_a_later_client_adds():
@@ -101,12 +120,66 @@ def test_ignores_fields_a_later_client_adds():
         line(inf="many"),
         line(rc=None),
         line(rc="1x"),
+        line(token="ABC123"),
+        line(token="abc-123"),
+        line(token="a" * 33),
+        line(token=""),
         line() + " rc=1",
         line() + " stray",
     ],
 )
 def test_rejects_lines_that_do_not_fit(text):
     assert parse_driver_status_line(text) is None
+
+
+def test_parses_the_install_line_linbo_writes():
+    assert parse_driver_install_line(INSTALLED) == {
+        "image": "win11",
+        "result": "installed",
+        "rc": 0,
+        "token": "0123456789abcdef",
+        "timestamp": "202612031015",
+    }
+
+
+@pytest.mark.parametrize("result, rc, expected_rc", [
+    ("no-change", "259", 259),
+    ("failed", "-536870353", -536870353),
+    ("failed", "-", None),
+    ("not-run", "-", None),
+])
+def test_parses_every_windows_result(result, rc, expected_rc):
+    entry = parse_driver_install_line(install_line(result=result, rc=rc))
+
+    assert (entry["result"], entry["rc"]) == (result, expected_rc)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        STAGED,
+        install_line(timestamp="2026120310"),
+        install_line(image="../win11"),
+        install_line(format="2"),
+        install_line(token=None),
+        install_line(token="-"),
+        install_line(token="XYZ"),
+        install_line(result="staged"),
+        install_line(result=None),
+        install_line(rc=None),
+        install_line(rc="1-"),
+        install_line(rc="12345678901"),
+        install_line() + " rc=1",
+    ],
+)
+def test_rejects_install_lines_that_do_not_fit(text):
+    assert parse_driver_install_line(text) is None
+
+
+def test_each_parser_takes_only_its_own_lines():
+    # Otherwise valid lines with the other keyword.
+    assert parse_driver_install_line(install_line().replace(" install: ", " drivers: ")) is None
+    assert parse_driver_status_line(line().replace(" drivers: ", " install: ")) is None
 
 
 # --- LinboDriverStatusManager -----------------------------------------------
@@ -223,6 +296,53 @@ def test_created_images_do_not_count_as_a_sync(tmp_path, monkeypatch):
     entry, = LinboDriverStatusManager(status_dir=tmp_path).list()
 
     assert entry["current"] is None
+
+
+def test_windows_result_is_attached_to_the_image(tmp_path, monkeypatch):
+    use_devices(monkeypatch, [{"hostname": "pc01"}])
+    write(tmp_path, "pc01_drivers.status", line(image="win10", token="bbb"), line(image="win11", token="ccc"))
+    write(tmp_path, "pc01_drivers-install.status", install_line(image="win11", token="aaa", result="failed", rc="5"))
+
+    win10, win11 = LinboDriverStatusManager(status_dir=tmp_path).list()
+
+    assert win10["windows"] is None
+    assert win11["windows"] == {
+        "result": "failed",
+        "rc": 5,
+        "token": "aaa",
+        "timestamp": "202612031015",
+        "reportedAt": win11["windows"]["reportedAt"],
+        "sameStaging": False,
+    }
+    assert win11["windows"]["reportedAt"].endswith("+00:00")
+
+
+def test_windows_result_of_the_staging_in_the_entry(tmp_path, monkeypatch):
+    use_devices(monkeypatch, [{"hostname": "pc01"}])
+    write(tmp_path, "pc01_drivers.status", line(token="ccc"))
+    write(tmp_path, "pc01_drivers-install.status", install_line(token="ccc"))
+
+    entry, = LinboDriverStatusManager(status_dir=tmp_path).list()
+
+    assert entry["windows"]["sameStaging"] is True
+
+
+def test_latest_windows_result_wins_in_any_case(tmp_path, monkeypatch):
+    use_devices(monkeypatch, [{"hostname": "pc01"}])
+    write(tmp_path, "pc01_drivers.status", line())
+    write(tmp_path, "pc01_drivers-install.status", install_line(timestamp="202612031015", result="not-run", rc="-"))
+    write(tmp_path, "PC01_drivers-install.status", install_line(timestamp="202612041015", result="installed"), "garbage")
+
+    entry, = LinboDriverStatusManager(status_dir=tmp_path).list()
+
+    assert entry["windows"]["result"] == "installed"
+
+
+def test_windows_result_alone_is_no_entry(tmp_path, monkeypatch):
+    use_devices(monkeypatch, [{"hostname": "pc01"}])
+    write(tmp_path, "pc01_drivers-install.status", install_line())
+
+    assert LinboDriverStatusManager(status_dir=tmp_path).list() == []
 
 
 def test_oversized_status_file_is_skipped(tmp_path, monkeypatch):

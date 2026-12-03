@@ -6,7 +6,13 @@ After every sync of an image with driver profiles, a client uploads one line,
 and the server keeps the latest line per image in
 /var/log/linuxmuster/linbo/<hostname>_drivers.status:
 
-    202612021430 drivers: win11 format=1 result=staged profiles=lenovo-21l4 inf=12 install=task rc=0
+    202612021430 drivers: win11 format=1 result=staged profiles=lenovo-21l4 inf=12 install=task rc=0 token=0f3a9c1e5b7d2468
+
+Windows installs the staged drivers at its next start. Before the next sync
+of the partition removes them, linbo_driverresult reports how that ended,
+for the staging with the same token, in <hostname>_drivers-install.status:
+
+    202612031015 install: win11 format=1 token=0f3a9c1e5b7d2468 result=installed rc=0
 
 The client writes these lines, so each one is parsed strictly; a line that
 does not fit is skipped. Fields added by a later client release are ignored.
@@ -36,6 +42,7 @@ from .hardware_inventory import DEFAULT_SCHOOL, client_file_hostname
 
 __all__ = [
     "LinboDriverStatusManager",
+    "parse_driver_install_line",
     "parse_driver_status_line",
 ]
 
@@ -52,9 +59,14 @@ RESULTS = frozenset(
 )
 # What will install staged drivers on the next Windows start.
 INSTALL_METHODS = frozenset({"task", "runonce", "none"})
+# How the installation of staged drivers ended in Windows.
+WINDOWS_RESULTS = frozenset({"installed", "no-change", "failed", "not-run"})
 
 _TIMESTAMP = re.compile(r"^\d{12}$")
 _COUNT = re.compile(r"^\d{1,9}$")
+_TOKEN = re.compile(r"^[0-9a-f]{1,32}$")
+# A cmd.exe %ERRORLEVEL%, negative for NTSTATUS-like codes.
+_EXIT_CODE = re.compile(r"^-?\d{1,10}$")
 
 
 def _count(value):
@@ -63,17 +75,25 @@ def _count(value):
     return int(value)
 
 
-def parse_driver_status_line(line: str) -> dict[str, Any] | None:
-    """Parse one line of a <hostname>_drivers.status file.
+def _token(value):
+    """Return a staging token, None for "-" (nothing was staged)."""
 
-    Return ``None`` for a line that is not a valid status line.
-    """
+    if value == "-":
+        return None
+    if value is None or not _TOKEN.fullmatch(value):
+        raise ValueError(f"not a token: {value!r}")
+    return value
+
+
+def _split_line(line, keyword):
+    """Return timestamp, image and key=value fields of a status line, or
+    None if it is not a <keyword> line in the known format."""
 
     fields = line.split()
     if (
         len(fields) < 3
         or not _TIMESTAMP.fullmatch(fields[0])
-        or fields[1] != "drivers:"
+        or fields[1] != f"{keyword}:"
     ):
         return None
 
@@ -85,9 +105,22 @@ def parse_driver_status_line(line: str) -> dict[str, Any] | None:
         values[key] = value
     if values.get("format") != STATUS_FORMAT:
         return None
+    return fields[0], fields[2], values
+
+
+def parse_driver_status_line(line: str) -> dict[str, Any] | None:
+    """Parse one line of a <hostname>_drivers.status file.
+
+    Return ``None`` for a line that is not a valid status line.
+    """
+
+    split = _split_line(line, "drivers")
+    if split is None:
+        return None
+    timestamp, image, values = split
 
     try:
-        image = _validated_driver_image(fields[2])
+        image = _validated_driver_image(image)
         result = values.get("result")
         if result not in RESULTS:
             raise ValueError(f"unknown result: {result!r}")
@@ -102,6 +135,8 @@ def parse_driver_status_line(line: str) -> dict[str, Any] | None:
         )
         inf_count = _count(values.get("inf", "0"))
         rc = _count(values.get("rc"))
+        # Lines of LINBO before the Windows result have no token.
+        token = _token(values.get("token", "-"))
     except ValueError as error:
         logger.debug("Ignoring LINBO driver status line: %s", error)
         return None
@@ -113,7 +148,43 @@ def parse_driver_status_line(line: str) -> dict[str, Any] | None:
         "infCount": inf_count,
         "install": None if install == "-" else install,
         "rc": rc,
-        "timestamp": fields[0],
+        "token": token,
+        "timestamp": timestamp,
+    }
+
+
+def parse_driver_install_line(line: str) -> dict[str, Any] | None:
+    """Parse one line of a <hostname>_drivers-install.status file.
+
+    Return ``None`` for a line that is not a valid install line.
+    """
+
+    split = _split_line(line, "install")
+    if split is None:
+        return None
+    timestamp, image, values = split
+
+    try:
+        image = _validated_driver_image(image)
+        token = _token(values.get("token"))
+        if token is None:
+            raise ValueError("no token")
+        result = values.get("result")
+        if result not in WINDOWS_RESULTS:
+            raise ValueError(f"unknown result: {result!r}")
+        rc = values.get("rc")
+        if rc != "-" and (rc is None or not _EXIT_CODE.fullmatch(rc)):
+            raise ValueError(f"not an exit code: {rc!r}")
+    except ValueError as error:
+        logger.debug("Ignoring LINBO driver install line: %s", error)
+        return None
+
+    return {
+        "image": image,
+        "result": result,
+        "rc": None if rc == "-" else int(rc),
+        "token": token,
+        "timestamp": timestamp,
     }
 
 
@@ -158,11 +229,13 @@ class LinboDriverStatusManager:
             return index
         for path in paths:
             name = path.name.lower()
-            if name.endswith(("_drivers.status", "_image.status")) and path.is_file():
+            if name.endswith(
+                ("_drivers.status", "_drivers-install.status", "_image.status")
+            ) and path.is_file():
                 index.setdefault(name, []).append(path)
         return index
 
-    def _read_entries(self, path: Path) -> list[dict[str, Any]]:
+    def _read_entries(self, path: Path, parse=parse_driver_status_line) -> list[dict[str, Any]]:
         """Return the valid entries of one status file, one per image."""
 
         try:
@@ -176,10 +249,21 @@ class LinboDriverStatusManager:
 
         entries = {}
         for line in text.splitlines():
-            entry = parse_driver_status_line(line)
+            entry = parse(line)
             if entry is not None:
                 entries[entry["image"]] = entry
         return [entries[image] for image in sorted(entries)]
+
+    def _latest(self, paths: list[Path], parse) -> dict[str, dict[str, Any]]:
+        """Return the latest entry per image of all case variants of a file."""
+
+        latest = {}
+        for path in sorted(paths):
+            for entry in self._read_entries(path, parse):
+                known = latest.get(entry["image"])
+                if known is None or entry["timestamp"] > known["timestamp"]:
+                    latest[entry["image"]] = entry
+        return latest
 
     @staticmethod
     def _last_applied(paths: list[Path]) -> dict[str, str]:
@@ -210,18 +294,20 @@ class LinboDriverStatusManager:
             return []
 
         file_hostname = client_file_hostname(self.school, hostname).lower()
-        latest = {}
-        for path in sorted(log_files.get(f"{file_hostname}_drivers.status", [])):
-            for entry in self._read_entries(path):
-                known = latest.get(entry["image"])
-                if known is None or entry["timestamp"] > known["timestamp"]:
-                    latest[entry["image"]] = entry
+        latest = self._latest(
+            log_files.get(f"{file_hostname}_drivers.status", []),
+            parse_driver_status_line,
+        )
         if not latest:
             return []
 
         entries = [latest[image] for image in sorted(latest)]
         last_applied = self._last_applied(
             log_files.get(f"{file_hostname}_image.status", [])
+        )
+        installs = self._latest(
+            log_files.get(f"{file_hostname}_drivers-install.status", []),
+            parse_driver_install_line,
         )
         return [
             {
@@ -235,9 +321,31 @@ class LinboDriverStatusManager:
                     None if entry["image"] not in last_applied
                     else last_applied[entry["image"]] <= entry["timestamp"]
                 ),
+                "windows": self._windows(installs.get(entry["image"]), entry),
             }
             for entry in entries
         ]
+
+    @staticmethod
+    def _windows(install, entry):
+        """Return how the last installation of the image's drivers ended in
+        Windows, or None if no client run reported it yet.
+
+        LINBO reads it at the start of the next sync, which then stages the
+        drivers again: it usually belongs to the staging before the one
+        in the entry, "sameStaging" tells.
+        """
+
+        if install is None:
+            return None
+        return {
+            "result": install["result"],
+            "rc": install["rc"],
+            "token": install["token"],
+            "timestamp": install["timestamp"],
+            "reportedAt": _synced_at(install["timestamp"]),
+            "sameStaging": install["token"] == entry["token"],
+        }
 
     def list(self) -> list[dict[str, Any]]:
         """Return the driver status entries of the school's clients."""
