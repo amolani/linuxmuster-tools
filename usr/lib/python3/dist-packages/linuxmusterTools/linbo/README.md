@@ -443,3 +443,64 @@ regenerated to match it.
 `publish_driverpostsync()` remains available as an explicit repair operation.
 Assigned profiles must be unassigned before their profile directory can be
 deleted, preventing a dispatcher from retaining a stale profile name.
+
+### Driver status
+
+After every sync of an image with driver profiles, a LINBO client reports
+what `linbo_driverpostsync` staged, and at the following sync how the
+installation of those drivers ended in Windows. The server keeps the latest
+line per image in `/var/log/linuxmuster/linbo`:
+
+```text
+<hostname>_drivers.status
+202612021430 drivers: win11 format=1 result=staged profiles=lenovo-21l4 inf=12 install=task rc=0 token=0f3a9c1e5b7d2468
+
+<hostname>_drivers-install.status
+202612031015 install: win11 format=1 token=0f3a9c1e5b7d2468 result=installed rc=0
+```
+
+`LinboDriverStatusManager` reads both files for the clients of one school.
+`list()` returns the entries of all clients, `get(hostname)` those of one
+client, or `None` if the client is not configured:
+
+```python
+from linuxmusterTools.linbo import LinboDriverStatusManager
+
+LinboDriverStatusManager(school="default-school").get("r101-pc01")
+```
+
+```python
+[{
+    "hostname": "r101-pc01", "school": "default-school", "room": "r101", "group": "win11",
+    "image": "win11", "result": "staged", "profiles": ["lenovo-21l4"], "infCount": 12,
+    "install": "task", "rc": 0, "token": "7c1d0e9a3f2b4856",
+    "timestamp": "202612031020", "syncedAt": "2026-12-03T09:20:00+00:00", "current": True,
+    "windows": {
+        "result": "installed", "rc": 0, "token": "0f3a9c1e5b7d2468",
+        "timestamp": "202612031015", "reportedAt": "2026-12-03T09:15:00+00:00",
+        "sameStaging": False,
+    },
+}]
+```
+
+`timestamp` is the client's clock as LINBO logs it. `syncedAt` and
+`reportedAt` read it in the server's time zone and give it in UTC; the
+example ran in Central European Time.
+
+- `result` is `staged`, `no-match`, `no-inf`, `failed`, `cleanup` or
+  `not-windows`; `install` is `task`, `runonce`, `none` or `None` when
+  nothing was staged.
+- `current` is `False` if `<hostname>_image.status` records a later sync of
+  the same image, which then ran without the driver hook, and `None` if it
+  records no sync of the image at all.
+- `windows` is `None` until a client reports a result. Its `result` is
+  `installed`, `no-change`, `failed` or `not-run`, `rc` pnputil's exit code.
+  LINBO reads it at the start of the next sync, which stages the drivers
+  again, so it usually belongs to the staging before the entry's;
+  `sameStaging` tells.
+
+The client writes these lines, so `parse_driver_status_line()` and
+`parse_driver_install_line()` accept only the known format and the manager
+skips any other line. Lines of an older LINBO without `token` still parse.
+The manager only reads; the CLI shows the entries with
+`lmncli linbo drivers status`.
