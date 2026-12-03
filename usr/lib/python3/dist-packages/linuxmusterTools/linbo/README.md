@@ -414,6 +414,21 @@ images.unassign_driver_profile("lenovo-21l4")
 These public manager methods resolve the named `LinboImageGroup` and delegate
 the image-specific work to its bound `WindowsDrivers` object.
 
+The image operations of `LinboImageManager` keep the assignments in step,
+as clients find the dispatcher by the image name:
+
+- `rename()` moves the assignments and the dispatcher to the new name. It
+  checks first that the new name suits the driver runtime, that no hook
+  written by hand holds the new dispatcher name and that every assigned
+  profile is readable; otherwise it raises `RuntimeError` and changes
+  nothing. If republishing fails after the image has moved,
+  `DriverAssignmentError` names the profiles to assign again.
+- `duplicate()` does not copy the dispatcher: a profile belongs to one
+  image, so the copy gets no drivers.
+- `delete()` of a whole image removes the assignments to it. The profiles and
+  their driver files stay. Deleting a backup (`date`) or the differential image
+  (`diff`) keeps the assignments.
+
 The former standalone package's flat `image = win11` form remains readable for
 upgrades and is rewritten in the canonical form by the next assignment.
 Assigned profile names can be resolved in deterministic order. The
