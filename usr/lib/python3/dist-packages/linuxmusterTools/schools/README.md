@@ -1,0 +1,39 @@
+# schools
+
+Create a new school of a [linuxmuster.net](https://www.linuxmuster.net) server.
+
+---
+
+## Requirements
+
+- Run as root on the linuxmuster.net server
+- `net` (samba-common-bin), `sophomorix-postinst`, `sophomorix-school`
+
+---
+
+## Usage
+
+```python
+from linuxmusterTools.schools import create_school
+
+# share on this server, in /srv/samba/schools/agy
+create_school('agy')
+
+# share on a fileserver: the server only keeps a DFS link to //file01.example.lan/agy
+create_school('agy', fileserver='file01.example.lan')
+```
+
+`create_school()` runs these steps and returns their log:
+
+1. Share of the school. A local share is set up like `linuxmuster-setup` sets up the share of `default-school`. With a fileserver, the share is a DFS link (`msdfs root`, `msdfs proxy`). The share must already exist on the fileserver, with quotas and the same administrator password, because sophomorix writes to it.
+2. The school is added to `SCHOOLS=` in the `[global]` section of `/etc/linuxmuster/sophomorix/sophomorix.conf`. The rest of the file stays as it is.
+3. `sophomorix-postinst <school>` writes `<school>/<school>.school.conf` and the netlogon scripts.
+4. `sophomorix-school --create --school <school>` creates the OU, the groups and the directories.
+
+The share comes first, because every sophomorix command stops if a school of `sophomorix.conf` has no share.
+
+A step that was already done is skipped, so a creation that failed half way can be run again. A share with the same name but other settings is refused.
+
+School names have 2 to 10 characters: lower case letters and digits, starting with a letter. The name prefixes the groups and the devices of the school (`agy-teachers`, `agy-pc01`), and a computer account has at most 15 characters.
+
+Errors: `ValueError` for an invalid name or fileserver, `SchoolCreateError` if a step fails.
