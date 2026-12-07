@@ -61,15 +61,21 @@ def check_fileserver(fileserver):
         raise ValueError('The fileserver must be a fully qualified host name, e.g. file01.example.lan.')
 
 
-def _run(args, log):
+def _run(args, log, timeout=1800):
     """
     Run a command, without a shell.
 
-    :raises SchoolCreateError: exit code not 0, or sophomorix printed an ERROR
+    :param timeout: Seconds, a hanging command would hold the job forever
+    :raises SchoolCreateError: exit code not 0, sophomorix printed an ERROR,
+        or the command did not end in time
     """
 
     log(f'$ {" ".join(args)}')
-    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    try:
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                errors='replace', timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise SchoolCreateError(f'{args[0]} did not end within {timeout} seconds') from error
     output = result.stdout.strip()
     if output:
         log(output)
@@ -86,7 +92,7 @@ def read_share(school):
     """
 
     result = subprocess.run(['net', 'conf', 'showshare', school], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, errors='replace')
+                            stderr=subprocess.DEVNULL, text=True, errors='replace', timeout=60)
     if result.returncode != 0:
         return None
 
@@ -126,48 +132,66 @@ def share_parameters(school, fileserver=None, workgroup=None):
     }
 
 
+# Parameters addshare sets, which a DFS link does not keep
+ADDSHARE_ONLY = ('guest ok', 'read only', 'path')
+
+
 def create_share(school, fileserver=None, workgroup=None, log=logger.info):
     """
-    Create the share of the school, or check the one already there.
+    Create the share of the school, or complete the one already there.
+
+    A share left half done by an interrupted run (addshare done, some
+    setparm not) is completed. A parameter set to another value means the
+    share is something else, and is refused.
 
     :raises SchoolCreateError: a share with this name exists with other settings
     """
 
+    if not fileserver and not workgroup:
+        raise SchoolCreateError('The samba workgroup is unknown, is /etc/samba/smb.conf readable?')
+
     wanted = share_parameters(school, fileserver, workgroup)
     existing = read_share(school)
+    path = f'{SCHOOLS_ROOT}/{school}'
 
     if existing is not None:
         different = sorted(
             key for key, value in wanted.items()
-            if existing.get(key, '').lower() != value.lower()
+            if key in existing and existing[key].lower() != value.lower()
         )
+        if fileserver and existing.get('msdfs root', 'no').lower() != 'yes' and existing.get('path'):
+            # a local share, unless it is the DFS link of an interrupted run
+            if existing['path'].rstrip('/') != path:
+                different.append('path')
         if different:
             raise SchoolCreateError(
                 f'The share {school} exists already with other settings ({", ".join(different)}).'
             )
         log(f'Share {school} exists already.')
-        return False
-
-    path = f'{SCHOOLS_ROOT}/{school}'
-    # net conf addshare needs an existing path, even for a DFS link
-    created_dir = not os.path.isdir(path)
-    os.makedirs(path, mode=0o755, exist_ok=True)
-
-    _run(['net', 'conf', 'addshare', school, path, 'writeable=y', 'guest_ok=n', f'Share for school {school}'], log)
-
-    if fileserver:
-        for parameter in ('guest ok', 'read only', 'path'):
-            _run(['net', 'conf', 'delparm', school, parameter], log)
-        if created_dir:
+        created = False
+    else:
+        # net conf addshare needs an existing path, even for a DFS link
+        created_dir = not os.path.isdir(path)
+        os.makedirs(path, mode=0o755, exist_ok=True)
+        _run(['net', 'conf', 'addshare', school, path, 'writeable=y', 'guest_ok=n', f'Share for school {school}'], log, 60)
+        if fileserver and created_dir:
             try:
                 os.rmdir(path)
             except OSError:
                 pass
+        existing = read_share(school) or {}
+        created = True
+
+    if fileserver:
+        for parameter in ADDSHARE_ONLY:
+            if parameter in existing:
+                _run(['net', 'conf', 'delparm', school, parameter], log, 60)
 
     for key, value in wanted.items():
-        _run(['net', 'conf', 'setparm', school, key, value], log)
+        if existing.get(key, '').lower() != value.lower():
+            _run(['net', 'conf', 'setparm', school, key, value], log, 60)
 
-    return True
+    return created
 
 
 def read_configured_schools(path=SOPHOMORIX_CONF):
@@ -182,23 +206,44 @@ def read_configured_schools(path=SOPHOMORIX_CONF):
     return _split_schools(lines[index])
 
 
+# sophomorix reads the file with Config::IniFiles and handle_trailing_comment
+TRAILING_COMMENT = re.compile(r'\s+[#;].*\Z')
+
+
+def _split_line(line):
+    """
+    :return: Value and trailing comment (with its blanks) of a key=value line
+    """
+
+    value = line.rstrip('\r\n').split('=', 1)[1]
+    match = TRAILING_COMMENT.search(value)
+    if match:
+        return value[:match.start()], match.group(0)
+    return value, ''
+
+
 def _split_schools(line):
-    value = line.split('=', 1)[1]
+    value, _ = _split_line(line)
     return [school.strip() for school in value.split(',') if school.strip()]
 
 
 def _schools_line(path):
-    with open(path, encoding='utf-8') as f:
+    # newline='' keeps CRLF line endings as they are
+    with open(path, encoding='utf-8', newline='') as f:
         lines = f.read().splitlines(keepends=True)
 
     section = None
+    found = []
     for index, line in enumerate(lines):
         stripped = line.strip()
         if stripped.startswith('[') and stripped.endswith(']'):
-            section = stripped[1:-1].strip().lower()
+            # sophomorix only knows [global], in lower case
+            section = stripped[1:-1].strip()
         elif section == 'global' and re.match(r'SCHOOLS\s*=', stripped):
-            return index, lines
-    return None, lines
+            found.append(index)
+    if len(found) > 1:
+        raise SchoolCreateError(f'{path} has SCHOOLS= {len(found)} times in [global], please merge them.')
+    return (found[0] if found else None), lines
 
 
 def add_to_sophomorix_conf(school, path=SOPHOMORIX_CONF, log=logger.info):
@@ -211,8 +256,12 @@ def add_to_sophomorix_conf(school, path=SOPHOMORIX_CONF, log=logger.info):
     :raises SchoolCreateError: the file has no [global] section
     """
 
+    # a symlink stays a symlink, its target is written
+    path = os.path.realpath(path)
+
     with locked(path):
         index, lines = _schools_line(path)
+        newline = '\r\n' if lines and lines[0].endswith('\r\n') else '\n'
 
         if index is not None:
             schools = _split_schools(lines[index])
@@ -221,22 +270,25 @@ def add_to_sophomorix_conf(school, path=SOPHOMORIX_CONF, log=logger.info):
                 return False
             line = lines[index]
             indent = line[:len(line) - len(line.lstrip())]
-            lines[index] = f'{indent}SCHOOLS={",".join(schools + [school])}\n'
+            _, comment = _split_line(line)
+            lines[index] = f'{indent}SCHOOLS={",".join(schools + [school])}{comment}{newline}'
         else:
-            headers = [i for i, line in enumerate(lines) if line.strip().lower() == '[global]']
+            headers = [i for i, line in enumerate(lines) if line.strip() == '[global]']
             if not headers:
                 raise SchoolCreateError(f'{path} has no [global] section.')
-            lines.insert(headers[0] + 1, f'\tSCHOOLS={school}\n')
+            lines.insert(headers[0] + 1, f'\tSCHOOLS={school}{newline}')
 
         if lines and not lines[-1].endswith('\n'):
-            lines[-1] += '\n'
+            lines[-1] += newline
 
         # Written in one go: sophomorix must never read half a file
         stat = os.stat(path)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.sophomorix.conf.')
         try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
                 f.writelines(lines)
+                f.flush()
+                os.fsync(f.fileno())
             os.chmod(tmp, stat.st_mode & 0o7777)
             os.chown(tmp, stat.st_uid, stat.st_gid)
             os.replace(tmp, path)
@@ -254,9 +306,12 @@ def create_school(school, fileserver=None, log=logger.info):
     Create a new school.
 
     1. the share, on this server or as DFS link to a fileserver
-    2. the school in SCHOOLS= of sophomorix.conf
-    3. sophomorix-postinst <school>: <school>.school.conf and netlogon scripts
+    2. sophomorix-postinst <school>: <school>.school.conf and netlogon scripts
+    3. the school in SCHOOLS= of sophomorix.conf
     4. sophomorix-school --create: OU, groups and directories in the AD
+
+    Every sophomorix command stops while a school of SCHOOLS= has no share
+    or no school.conf, so both come before SCHOOLS=.
 
     A share on a fileserver must exist there before, with the same
     administrator password and quotas, as sophomorix writes to it.
@@ -291,11 +346,11 @@ def create_school(school, fileserver=None, log=logger.info):
         create_share(school, fileserver, samba.SAMBA_WORKGROUP, _log)
         samba.load_shares()
 
-        _log(f'# 2/4 {SOPHOMORIX_CONF}')
-        add_to_sophomorix_conf(school, log=_log)
-
-        _log('# 3/4 sophomorix-postinst')
+        _log('# 2/4 sophomorix-postinst')
         _run(['sophomorix-postinst', school], _log)
+
+        _log(f'# 3/4 {SOPHOMORIX_CONF}')
+        add_to_sophomorix_conf(school, log=_log)
 
         _log('# 4/4 sophomorix-school --create')
         _run(['sophomorix-school', '--create', '--school', school], _log)
@@ -306,6 +361,10 @@ def create_school(school, fileserver=None, log=logger.info):
         # what was done before the failing step, to show with the error
         error.log = '\n'.join(lines)
         raise
+    except Exception as error:
+        wrapped = SchoolCreateError(f'{type(error).__name__}: {error}')
+        wrapped.log = '\n'.join(lines)
+        raise wrapped from error
 
     _log(f'School {school} created.')
     return '\n'.join(lines)

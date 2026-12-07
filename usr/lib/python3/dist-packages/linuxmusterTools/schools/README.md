@@ -26,13 +26,13 @@ create_school('agy', fileserver='file01.example.lan')
 `create_school()` runs these steps and returns their log:
 
 1. Share of the school. A local share is set up like `linuxmuster-setup` sets up the share of `default-school`. With a fileserver, the share is a DFS link (`msdfs root`, `msdfs proxy`). The share must already exist on the fileserver, with quotas and the same administrator password, because sophomorix writes to it.
-2. The school is added to `SCHOOLS=` in the `[global]` section of `/etc/linuxmuster/sophomorix/sophomorix.conf`. The rest of the file stays as it is.
-3. `sophomorix-postinst <school>` writes `<school>/<school>.school.conf` and the netlogon scripts.
+2. `sophomorix-postinst <school>` writes `<school>/<school>.school.conf` and the netlogon scripts.
+3. The school is added to `SCHOOLS=` in the `[global]` section of `/etc/linuxmuster/sophomorix/sophomorix.conf`. The rest of the file stays as it is (comments, CRLF line endings, mode and owner).
 4. `sophomorix-school --create --school <school>` creates the OU, the groups and the directories.
 
-The share comes first, because every sophomorix command stops if a school of `sophomorix.conf` has no share.
+Share and school.conf come before `SCHOOLS=`, because every sophomorix command stops while a school of `sophomorix.conf` has no share or no school.conf.
 
-A step that was already done is skipped, so a creation that failed half way can be run again. A share with the same name but other settings is refused.
+A step that was already done is skipped, so a creation that failed half way can be run again; a share left half done is completed. A share with the same name and other settings is refused. The local share gets `valid users` like the share of `default-school` (`administrator` and `@SCHOOLS`), the directory ACLs set by sophomorix separate the schools.
 
 School names have 2 to 10 characters: lower case letters and digits, starting with a letter. The name prefixes the groups and the devices of the school (`agy-teachers`, `agy-pc01`), and a computer account has at most 15 characters.
 
