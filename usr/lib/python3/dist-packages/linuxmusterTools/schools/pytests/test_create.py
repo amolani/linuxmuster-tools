@@ -174,34 +174,67 @@ def test_refused_files(tmp_path, content):
         add_to_sophomorix_conf('agy', path=str(path), log=lambda m: None)
 
 
-def test_create_school_order_and_log(monkeypatch):
+@pytest.fixture
+def fake_env(monkeypatch):
+    """create_school() with samba, the AD and the steps replaced."""
     import sys, types
-    steps = []
-    fake_samba = types.SimpleNamespace(SAMBA_WORKGROUP='LMN', load_shares=lambda: steps.append('load_shares'))
-    monkeypatch.setitem(sys.modules, 'linuxmusterTools.lmnconfig.samba', fake_samba)
     import linuxmusterTools.lmnconfig as lmnconfig
+    env = types.SimpleNamespace(steps=[], in_ad=[False, True])
+    fake_samba = types.SimpleNamespace(SAMBA_WORKGROUP='LMN', load_shares=lambda: env.steps.append('load_shares'))
     monkeypatch.setattr(lmnconfig, 'samba', fake_samba, raising=False)
+    monkeypatch.setitem(sys.modules, 'linuxmusterTools.lmnconfig.samba', fake_samba)
     fake_checks = types.ModuleType('linuxmusterTools.ldapconnector.checks.schools')
-    fake_checks.is_valid_school = lambda school: steps.append('check') or True
+
+    def is_valid_school(school):
+        env.steps.append('check')
+        return env.in_ad.pop(0)
+
+    fake_checks.is_valid_school = is_valid_school
     monkeypatch.setitem(sys.modules, 'linuxmusterTools.ldapconnector.checks.schools', fake_checks)
-    monkeypatch.setattr(create, 'create_share', lambda *a, **k: steps.append('share'))
-    monkeypatch.setattr(create, 'add_to_sophomorix_conf', lambda school, log: steps.append('conf'))
-    monkeypatch.setattr(create, '_run', lambda args, log, timeout=0: steps.append(args[0]))
+    monkeypatch.setattr(create, 'create_share', lambda *a, **k: env.steps.append('share'))
+    monkeypatch.setattr(create, 'add_to_sophomorix_conf', lambda school, log: env.steps.append('conf'))
+    monkeypatch.setattr(create, '_run', lambda args, log, timeout=0: env.steps.append(args[0]))
+    return env
+
+
+def test_create_school_order_and_log(fake_env):
     log = create.create_school('agy')
-    assert steps == ['share', 'load_shares', 'sophomorix-postinst', 'conf', 'sophomorix-school', 'check']
+    assert fake_env.steps == ['check', 'share', 'load_shares', 'sophomorix-postinst', 'conf', 'sophomorix-school', 'check']
     assert log.endswith('School agy created.')
 
 
-def test_create_school_keeps_the_log_of_any_error(monkeypatch):
-    import sys, types
-    fake_samba = types.SimpleNamespace(SAMBA_WORKGROUP='LMN', load_shares=lambda: None)
-    import linuxmusterTools.lmnconfig as lmnconfig
-    monkeypatch.setattr(lmnconfig, 'samba', fake_samba, raising=False)
-    monkeypatch.setitem(sys.modules, 'linuxmusterTools.lmnconfig.samba', fake_samba)
-    fake_checks = types.ModuleType('linuxmusterTools.ldapconnector.checks.schools')
-    fake_checks.is_valid_school = lambda school: True
-    monkeypatch.setitem(sys.modules, 'linuxmusterTools.ldapconnector.checks.schools', fake_checks)
+def test_an_existing_school_is_refused(fake_env):
+    fake_env.in_ad = [True]
+    with pytest.raises(create.SchoolExistsError):
+        create.create_school('agy')
+    assert fake_env.steps == ['check']
 
+
+def test_exist_ok_completes_a_creation(fake_env):
+    fake_env.in_ad = [True]
+    create.create_school('agy', exist_ok=True)
+    assert fake_env.steps[0] == 'share' and fake_env.steps[-1] == 'check'
+
+
+def test_a_school_missing_in_the_ad_afterwards_is_an_error(fake_env):
+    fake_env.in_ad = [False, False]
+    with pytest.raises(SchoolCreateError, match='did not create') as error:
+        create.create_school('agy')
+    assert '# 4/4' in error.value.log
+
+
+def test_a_failed_step_keeps_the_log(fake_env, monkeypatch):
+    def run(args, log, timeout=0):
+        if args[0] == 'sophomorix-postinst':
+            raise SchoolCreateError('postinst failed')
+
+    monkeypatch.setattr(create, '_run', run)
+    with pytest.raises(SchoolCreateError, match='postinst failed') as error:
+        create.create_school('agy')
+    assert error.value.log.splitlines() == ['# 1/4 share agy', '# 2/4 sophomorix-postinst']
+
+
+def test_create_school_keeps_the_log_of_any_error(fake_env, monkeypatch):
     def broken(*a, **k):
         raise OSError('disk full')
 
@@ -209,3 +242,52 @@ def test_create_school_keeps_the_log_of_any_error(monkeypatch):
     with pytest.raises(SchoolCreateError, match='OSError: disk full') as error:
         create.create_school('agy')
     assert error.value.log.startswith('# 1/4 share agy')
+
+
+def test_timeout():
+    with pytest.raises(SchoolCreateError, match='did not end'):
+        create._run(['sleep', '5'], lambda m: None, timeout=0.2)
+
+
+def test_error_without_create_school_has_a_log():
+    assert SchoolCreateError('x').log == ''
+
+
+@pytest.mark.parametrize('fileserver', [5, ['a.b']])
+def test_a_fileserver_of_another_type_is_a_value_error(fileserver):
+    with pytest.raises(ValueError):
+        check_fileserver(fileserver)
+
+
+def test_upper_case_fileserver_is_accepted():
+    check_fileserver('File01.Example.lan')
+
+
+def test_a_local_share_with_data_is_not_turned_into_a_dfs_link(tmp_path, monkeypatch):
+    monkeypatch.setattr(create, 'SCHOOLS_ROOT', str(tmp_path))
+    (tmp_path / 'agy').mkdir()
+    (tmp_path / 'agy' / 'students').mkdir()
+    monkeypatch.setattr(create, 'read_share', lambda school: {'path': f'{tmp_path}/agy', 'guest ok': 'no'})
+    monkeypatch.setattr(create, '_run', lambda *a, **k: pytest.fail('must not run'))
+    with pytest.raises(SchoolCreateError, match='with data'):
+        create_share('agy', 'file01.example.lan', 'LMN', log=lambda m: None)
+
+
+@pytest.mark.parametrize('fileserver', [None, 'file01.example.lan'])
+def test_a_failed_addshare_leaves_no_directory(tmp_path, monkeypatch, fileserver):
+    monkeypatch.setattr(create, 'SCHOOLS_ROOT', str(tmp_path))
+    monkeypatch.setattr(create, 'read_share', lambda school: None)
+
+    def fail(*a, **k):
+        raise SchoolCreateError('addshare failed')
+
+    monkeypatch.setattr(create, '_run', fail)
+    with pytest.raises(SchoolCreateError):
+        create_share('agy', fileserver, 'LMN', log=lambda m: None)
+    assert not (tmp_path / 'agy').exists()
+
+
+def test_only_the_api_is_exported():
+    import linuxmusterTools.schools as schools
+    assert not hasattr(schools, 'subprocess') and not hasattr(schools, 'os')
+    assert hasattr(schools, 'create_school') and hasattr(schools, 'SchoolExistsError')

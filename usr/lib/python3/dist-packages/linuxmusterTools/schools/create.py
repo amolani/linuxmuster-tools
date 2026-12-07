@@ -2,9 +2,11 @@
 Create a new school: its share, its entry in sophomorix.conf, its
 configuration and its OU in the AD.
 
-Every sophomorix command stops if a school of sophomorix.conf has no share,
-so the share comes first. Every step is skipped if it was already done, so a
-creation that failed half way can be run again.
+Every sophomorix command stops if a school of sophomorix.conf has no share
+or no school.conf, so both come first. A creation that failed half way can
+be run again: share and sophomorix.conf are only completed, the two
+sophomorix commands run again (they keep what exists, sophomorix-postinst
+rewrites the lmn netlogon scripts).
 """
 
 import logging
@@ -15,6 +17,11 @@ import tempfile
 
 from ..lmnconfig.locking import locked
 
+
+__all__ = [
+    'SchoolCreateError', 'SchoolExistsError', 'check_fileserver', 'check_school_name',
+    'create_school',
+]
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +42,13 @@ FILESERVER_PATTERN = re.compile(rf'(?=.{{1,253}}\Z){HOST_LABEL}(\.{HOST_LABEL})+
 
 class SchoolCreateError(RuntimeError):
     """Raised when a step of the creation failed."""
+
+    # log of the creation up to the error, set by create_school()
+    log = ''
+
+
+class SchoolExistsError(SchoolCreateError):
+    """Raised when the school exists already and exist_ok is not set."""
 
 
 def check_school_name(school):
@@ -57,7 +71,7 @@ def check_fileserver(fileserver):
     :raises ValueError: not a fully qualified host name
     """
 
-    if not isinstance(fileserver, str) or not FILESERVER_PATTERN.fullmatch(fileserver):
+    if not isinstance(fileserver, str) or not FILESERVER_PATTERN.fullmatch(fileserver.lower()):
         raise ValueError('The fileserver must be a fully qualified host name, e.g. file01.example.lan.')
 
 
@@ -160,9 +174,14 @@ def create_share(school, fileserver=None, workgroup=None, log=logger.info):
             if key in existing and existing[key].lower() != value.lower()
         )
         if fileserver and existing.get('msdfs root', 'no').lower() != 'yes' and existing.get('path'):
-            # a local share, unless it is the DFS link of an interrupted run
+            # a local share, unless it is the DFS link of an interrupted run,
+            # which always leaves an empty directory (or none)
             if existing['path'].rstrip('/') != path:
                 different.append('path')
+            elif os.path.isdir(path) and os.listdir(path):
+                raise SchoolCreateError(
+                    f'The share {school} is a local share with data in {path}, it is not turned into a DFS link.'
+                )
         if different:
             raise SchoolCreateError(
                 f'The share {school} exists already with other settings ({", ".join(different)}).'
@@ -173,12 +192,17 @@ def create_share(school, fileserver=None, workgroup=None, log=logger.info):
         # net conf addshare needs an existing path, even for a DFS link
         created_dir = not os.path.isdir(path)
         os.makedirs(path, mode=0o755, exist_ok=True)
-        _run(['net', 'conf', 'addshare', school, path, 'writeable=y', 'guest_ok=n', f'Share for school {school}'], log, 60)
-        if fileserver and created_dir:
-            try:
-                os.rmdir(path)
-            except OSError:
-                pass
+        added = False
+        try:
+            _run(['net', 'conf', 'addshare', school, path, 'writeable=y', 'guest_ok=n', f'Share for school {school}'], log, 60)
+            added = True
+        finally:
+            # a DFS link needs no directory, a failed addshare none either
+            if created_dir and (fileserver or not added):
+                try:
+                    os.rmdir(path)
+                except OSError:
+                    pass
         existing = read_share(school) or {}
         created = True
 
@@ -301,7 +325,12 @@ def add_to_sophomorix_conf(school, path=SOPHOMORIX_CONF, log=logger.info):
     return True
 
 
-def create_school(school, fileserver=None, log=logger.info):
+# Key of the lock of a whole creation: not the path of sophomorix.conf,
+# which add_to_sophomorix_conf() locks on its own
+CREATE_LOCK = 'linuxmuster-tools/schools.create'
+
+
+def create_school(school, fileserver=None, exist_ok=False, log=logger.info):
     """
     Create a new school.
 
@@ -313,24 +342,34 @@ def create_school(school, fileserver=None, log=logger.info):
     Every sophomorix command stops while a school of SCHOOLS= has no share
     or no school.conf, so both come before SCHOOLS=.
 
+    Run again with exist_ok=True after a failure: share and SCHOOLS= are
+    only completed, the two sophomorix commands run again. They keep what
+    exists; sophomorix-postinst rewrites the lmn netlogon scripts of the
+    school (the custom ones stay).
+
     A share on a fileserver must exist there before, with the same
     administrator password and quotas, as sophomorix writes to it.
+
+    One creation runs at a time on the server.
 
     :param school: Name of the new school
     :param fileserver: Fully qualified name of the fileserver, None for a
         share on this server
+    :param exist_ok: Run even if the school is in the AD already, to
+        complete a creation that failed after sophomorix-school created it
     :param log: Called with every step and the output of the commands
     :return: The log of the creation
     :rtype: basestring
     :raises ValueError: invalid school name or fileserver
+    :raises SchoolExistsError: the school is in the AD and exist_ok is False
     :raises SchoolCreateError: a step failed, the steps before it stay
         done; its log attribute has the log up to the error
     """
 
     check_school_name(school)
     if fileserver is not None:
-        fileserver = fileserver.lower()
         check_fileserver(fileserver)
+        fileserver = fileserver.lower()
 
     from ..lmnconfig import samba
     from ..ldapconnector.checks.schools import is_valid_school
@@ -341,30 +380,34 @@ def create_school(school, fileserver=None, log=logger.info):
         lines.append(message)
         log(message)
 
-    try:
-        _log(f'# 1/4 share {school}' + (f' on {fileserver}' if fileserver else ''))
-        create_share(school, fileserver, samba.SAMBA_WORKGROUP, _log)
-        samba.load_shares()
+    with locked(CREATE_LOCK):
+        try:
+            if not exist_ok and is_valid_school(school):
+                raise SchoolExistsError(f'The school {school} exists already.')
 
-        _log('# 2/4 sophomorix-postinst')
-        _run(['sophomorix-postinst', school], _log)
+            _log(f'# 1/4 share {school}' + (f' on {fileserver}' if fileserver else ''))
+            create_share(school, fileserver, samba.SAMBA_WORKGROUP, _log)
+            samba.load_shares()
 
-        _log(f'# 3/4 {SOPHOMORIX_CONF}')
-        add_to_sophomorix_conf(school, log=_log)
+            _log('# 2/4 sophomorix-postinst')
+            _run(['sophomorix-postinst', school], _log)
 
-        _log('# 4/4 sophomorix-school --create')
-        _run(['sophomorix-school', '--create', '--school', school], _log)
+            _log(f'# 3/4 {SOPHOMORIX_CONF}')
+            add_to_sophomorix_conf(school, log=_log)
 
-        if not is_valid_school(school):
-            raise SchoolCreateError(f'sophomorix-school did not create the school {school} in the AD.')
-    except SchoolCreateError as error:
-        # what was done before the failing step, to show with the error
-        error.log = '\n'.join(lines)
-        raise
-    except Exception as error:
-        wrapped = SchoolCreateError(f'{type(error).__name__}: {error}')
-        wrapped.log = '\n'.join(lines)
-        raise wrapped from error
+            _log('# 4/4 sophomorix-school --create')
+            _run(['sophomorix-school', '--create', '--school', school], _log)
+
+            if not is_valid_school(school):
+                raise SchoolCreateError(f'sophomorix-school did not create the school {school} in the AD.')
+        except SchoolCreateError as error:
+            # what was done before the failing step, to show with the error
+            error.log = '\n'.join(lines)
+            raise
+        except Exception as error:
+            wrapped = SchoolCreateError(f'{type(error).__name__}: {error}')
+            wrapped.log = '\n'.join(lines)
+            raise wrapped from error
 
     _log(f'School {school} created.')
     return '\n'.join(lines)

@@ -21,6 +21,9 @@ create_school('agy')
 
 # share on a fileserver: the server only keeps a DFS link to //file01.example.lan/agy
 create_school('agy', fileserver='file01.example.lan')
+
+# continue a creation that failed
+create_school('agy', exist_ok=True)
 ```
 
 `create_school()` runs these steps and returns their log:
@@ -32,8 +35,8 @@ create_school('agy', fileserver='file01.example.lan')
 
 Share and school.conf come before `SCHOOLS=`, because every sophomorix command stops while a school of `sophomorix.conf` has no share or no school.conf.
 
-A step that was already done is skipped, so a creation that failed half way can be run again; a share left half done is completed. A share with the same name and other settings is refused. The local share gets `valid users` like the share of `default-school` (`administrator` and `@SCHOOLS`), the directory ACLs set by sophomorix separate the schools.
+An existing school is refused with `SchoolExistsError`. After a failure, run it again with `exist_ok=True`: share and `SCHOOLS=` are only completed (a share left half done too), the two sophomorix commands run again. They keep what exists; `sophomorix-postinst` rewrites the `lmn` netlogon scripts of the school, the `custom` ones stay. One creation runs at a time. A share with the same name and other settings is refused. The local share gets `valid users` like the share of `default-school` (`administrator` and `@SCHOOLS`), the directory ACLs set by sophomorix separate the schools.
 
 School names have 2 to 10 characters: lower case letters and digits, starting with a letter. The name prefixes the groups and the devices of the school (`agy-teachers`, `agy-pc01`), and a computer account has at most 15 characters.
 
-Errors: `ValueError` for an invalid name or fileserver, `SchoolCreateError` if a step fails.
+Errors: `ValueError` for an invalid name or fileserver, `SchoolExistsError` for an existing school, `SchoolCreateError` if a step fails (its `log` has the log up to the error).
