@@ -365,6 +365,48 @@ def test_get_distinguishes_unknown_clients_from_clients_without_status(tmp_path,
         manager.get("../pc01")
 
 
+def test_get_reads_only_the_client_files_in_any_case(tmp_path, monkeypatch):
+    use_devices(monkeypatch, [{"hostname": "pc01"}, {"hostname": "pc02"}])
+    write(tmp_path, "PC01_drivers.status", line(image="win11", timestamp="202612021430"))
+    write(tmp_path, "pc01_drivers.status", line(image="win10"))
+    write(tmp_path, "Pc01_drivers-install.status", install_line(image="win11", token="abc123"))
+    write(tmp_path, "PC01_image.status", '202612021500 applied: win11.qcow2 "202601010000"')
+    write(tmp_path, "pc02_drivers.status", line())
+    write(tmp_path, "pc02_drivers-install.status", install_line())
+    write(tmp_path, "pc02_image.status", '202612021500 applied: win11.qcow2 "202601010000"')
+    manager = LinboDriverStatusManager(status_dir=tmp_path)
+    expected = [e for e in manager.list() if e["hostname"] == "pc01"]
+    read = []
+    read_entries = LinboDriverStatusManager._read_entries
+    image_entries = status_module._get_image_status_entries
+
+    def spy_entries(self, path, parse=parse_driver_status_line):
+        read.append(path.name)
+        return read_entries(self, path, parse)
+
+    def spy_image(path):
+        read.append(Path(path).name)
+        return image_entries(path)
+
+    monkeypatch.setattr(LinboDriverStatusManager, "_read_entries", spy_entries)
+    monkeypatch.setattr(status_module, "_get_image_status_entries", spy_image)
+
+    assert manager.get("pc01") == expected
+    assert sorted(manager._log_files({"pc01_drivers.status", "pc01_image.status"})) == [
+        "pc01_drivers.status",
+        "pc01_image.status",
+    ]
+    assert [e["image"] for e in expected] == ["win10", "win11"]
+    assert expected[1]["current"] is False
+    assert expected[1]["windows"]["sameStaging"] is True
+    assert sorted(read) == [
+        "PC01_drivers.status",
+        "PC01_image.status",
+        "Pc01_drivers-install.status",
+        "pc01_drivers.status",
+    ]
+
+
 def test_missing_log_directory_gives_no_entries(tmp_path, monkeypatch):
     use_devices(monkeypatch, [{"hostname": "pc01"}])
 

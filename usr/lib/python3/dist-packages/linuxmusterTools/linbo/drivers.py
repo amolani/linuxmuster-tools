@@ -149,6 +149,12 @@ def profile_matches(match, vendor, product):
     Mirrors the comparison ``linbo_driverpostsync`` runs on the client: the
     vendor is equal or ``*``, and the product contains the configured value
     or is ``*``. Both comparisons are case-sensitive.
+
+    ``match`` is a profile's ``matchConf`` as get_profile() returns it, with
+    one product. The client also accepts a match.conf with several product
+    lines, any of which may match, and ``#`` in a value. get_profile()
+    refuses such a file and list_profiles() skips it, so this function only
+    ever sees single-product matches.
     """
 
     client_vendor = _client_dmi_value(vendor)

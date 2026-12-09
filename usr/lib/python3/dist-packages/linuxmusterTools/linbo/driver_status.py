@@ -15,7 +15,9 @@ for the staging with the same token, in <hostname>_drivers-install.status:
     202612031015 install: win11 format=1 token=0f3a9c1e5b7d2468 result=installed rc=0
 
 The client writes these lines, so each one is parsed strictly; a line that
-does not fit is skipped. Fields added by a later client release are ignored.
+does not fit is skipped. Extra key=value fields, as a later client release
+may add, are ignored, but a field without "=" or a repeated key makes the
+whole line invalid.
 
 An entry is current if no later sync of the same image is recorded in
 <hostname>_image.status: such a sync ran without the driver hook, e.g. on an
@@ -27,6 +29,7 @@ partition.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +70,8 @@ _COUNT = re.compile(r"^\d{1,9}$")
 _TOKEN = re.compile(r"^[0-9a-f]{1,32}$")
 # A cmd.exe %ERRORLEVEL%, negative for NTSTATUS-like codes.
 _EXIT_CODE = re.compile(r"^-?\d{1,10}$")
+# The files of one client in the log directory, after its file hostname.
+_STATUS_SUFFIXES = ("_drivers.status", "_drivers-install.status", "_image.status")
 
 
 def _count(value):
@@ -188,6 +193,14 @@ def parse_driver_install_line(line: str) -> dict[str, Any] | None:
     }
 
 
+def _client_file_names(school, hostname):
+    """Return the lower-case names of a client's driver status, install
+    status and image status files."""
+
+    prefix = client_file_hostname(school, hostname).lower()
+    return tuple(f"{prefix}{suffix}" for suffix in _STATUS_SUFFIXES)
+
+
 def _synced_at(timestamp):
     """Return a client timestamp as ISO 8601 UTC, or None."""
 
@@ -213,26 +226,29 @@ class LinboDriverStatusManager:
         self.status_dir = Path(status_dir)
         self.devices = Devices(school=school)
 
-    def _log_files(self) -> dict[str, list[Path]]:
+    def _log_files(self, names=None) -> dict[str, list[Path]]:
         """Index the status files of the log directory by lower-case name.
 
         rsync-pre-download.sh names them after the client's reverse DNS
         name, not after devices.csv, and DNS is case insensitive: as in
         last_sync() of config.py, every case variant of a name is read.
+        That takes one listing of the directory; with ``names``, a set of
+        lower-case file names, only those files are checked further.
         """
 
         index = {}
         try:
-            paths = list(self.status_dir.iterdir())
+            with os.scandir(self.status_dir) as entries:
+                for entry in entries:
+                    name = entry.name.lower()
+                    if names is None:
+                        wanted = name.endswith(_STATUS_SUFFIXES)
+                    else:
+                        wanted = name in names
+                    if wanted and entry.is_file():
+                        index.setdefault(name, []).append(Path(entry.path))
         except OSError as error:
             logger.warning("Could not list %s: %s", self.status_dir, error)
-            return index
-        for path in paths:
-            name = path.name.lower()
-            if name.endswith(
-                ("_drivers.status", "_drivers-install.status", "_image.status")
-            ) and path.is_file():
-                index.setdefault(name, []).append(path)
         return index
 
     def _read_entries(self, path: Path, parse=parse_driver_status_line) -> list[dict[str, Any]]:
@@ -293,20 +309,20 @@ class LinboDriverStatusManager:
             logger.warning("Ignoring LINBO client without a valid hostname")
             return []
 
-        file_hostname = client_file_hostname(self.school, hostname).lower()
+        status, install_status, image_status = _client_file_names(
+            self.school, hostname
+        )
         latest = self._latest(
-            log_files.get(f"{file_hostname}_drivers.status", []),
+            log_files.get(status, []),
             parse_driver_status_line,
         )
         if not latest:
             return []
 
         entries = [latest[image] for image in sorted(latest)]
-        last_applied = self._last_applied(
-            log_files.get(f"{file_hostname}_image.status", [])
-        )
+        last_applied = self._last_applied(log_files.get(image_status, []))
         installs = self._latest(
-            log_files.get(f"{file_hostname}_drivers-install.status", []),
+            log_files.get(install_status, []),
             parse_driver_install_line,
         )
         return [
@@ -366,4 +382,6 @@ class LinboDriverStatusManager:
         client = self.devices.get_client(hostname)
         if client is None:
             return None
-        return self._read_client(client, self._log_files())
+        # File names are compared in lower case, so the name as given does.
+        names = set(_client_file_names(self.school, hostname))
+        return self._read_client(client, self._log_files(names))

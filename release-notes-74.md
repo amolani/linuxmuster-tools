@@ -56,6 +56,12 @@ duplicated in those projects has moved here.
   itself), so that a caller can keep only the machines of one school.
 - LINBO hardware inventory reader, Windows driver profile metadata, image
   driver assignments and dispatcher rendering (@amolani).
+- `profile_matches()` applies a driver profile's match to a client's DMI as
+  `linbo_driverpostsync` does on the client, and `suggest_match()` derives a
+  match from one client's hardware inventory (for Lenovo, the machine type
+  instead of the full model number). `LinboDriverStatusManager` reads what
+  the clients report: after each sync the drivers staged per image, at the
+  next one how their installation ended in Windows (@amolani).
 
 ---
 

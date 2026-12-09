@@ -502,5 +502,5 @@ example ran in Central European Time.
 The client writes these lines, so `parse_driver_status_line()` and
 `parse_driver_install_line()` accept only the known format and the manager
 skips any other line. Lines of an older LINBO without `token` still parse.
-The manager only reads; the CLI shows the entries with
+The manager only reads. linuxmuster-cli7 shows the entries with
 `lmncli linbo drivers status`.
