@@ -304,6 +304,21 @@ def test_delete_specific_backup_by_date(environment):
     assert (image_dir / "ubuntu.qcow2").exists()
 
 
+def test_delete_of_an_unknown_backup_keeps_the_image(environment):
+    images_root, images = environment
+    image_dir = _create_image(images_root, "ubuntu")
+    backup_ts = "202512241000"
+    _create_backup(image_dir, "ubuntu", backup_ts)
+    images.list()
+
+    with pytest.raises(FileNotFoundError, match="Image ubuntu has no backup of"):
+        images.delete("ubuntu", date=timestamp2date("202512251000"))
+
+    assert "ubuntu" in images.groups
+    assert (image_dir / "ubuntu.qcow2").exists()
+    assert (image_dir / "backups" / backup_ts).exists()
+
+
 def test_delete_whole_group(environment):
     images_root, images = environment
     image_dir = _create_image(images_root, "ubuntu")

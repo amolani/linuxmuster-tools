@@ -66,6 +66,9 @@ duplicated in those projects has moved here.
   `IncompleteImageInfoError` replace silent `print()`-and-return or crashes;
   fixed a backup-only deletion bug (`self.images[group]` instead of
   `self.groups[group]`).
+- `LinboImageManager.delete()` with a `date` that names no backup raises
+  `FileNotFoundError`. Before, it deleted the whole image with all its
+  backups (found in the review of #22).
 - Renaming or duplicating an image left behind a `.torrent` and a `.hash`
   describing the previous name: a torrent embeds the file name it serves, so
   neither survives the rename. Both are now dropped and rebuilt with

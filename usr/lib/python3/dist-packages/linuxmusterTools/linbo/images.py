@@ -697,13 +697,18 @@ class LinboImageManager:
 
         :param group: Name of the linbo image
         :type group: str
-        :param date: timestamp of a backup
+        :param date: timestamp of a backup; FileNotFoundError if the image has
+                     no backup of that date
         :type date: str
         :param diff: only delete a differential image
         :type diff: bool
         """
 
         if group in self.groups:
+            # A date that names no backup used to fall through to deleting
+            # the whole image, backups included.
+            if date and not diff and date not in self.groups[group].backups:
+                raise FileNotFoundError(f"Image {group} has no backup of {date}")
             if diff:
                 # Only delete a differential image
                 self.groups[group].diff_image.delete()
