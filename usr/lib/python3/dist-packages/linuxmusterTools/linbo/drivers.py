@@ -232,9 +232,7 @@ class LinboDriverManager:
         self._ensure_base_directory()
 
         profiles = []
-        for candidate in sorted(self.base.iterdir(), key=lambda path: path.name):
-            if candidate.name.startswith("."):
-                continue
+        for candidate in self._profile_candidates():
             try:
                 profile = self.get_profile(candidate.name)
             except (OSError, ValueError, ConfigObjError) as error:
@@ -249,6 +247,27 @@ class LinboDriverManager:
             if profile is not None:
                 profiles.append(profile)
         return profiles
+
+    def _profile_candidates(self):
+        """Return the entries of the drivers base that may be profiles,
+        sorted by name.
+
+        Dot entries are this module's own (lock, deletion quarantine). A
+        file next to the profiles, such as a README, deploys nothing:
+        clients only fetch the profile directories a dispatcher names.
+        """
+
+        candidates = []
+        for candidate in sorted(self.base.iterdir(), key=lambda path: path.name):
+            if candidate.name.startswith("."):
+                continue
+            try:
+                mode = candidate.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
+                candidates.append(candidate)
+        return candidates
 
     def get_profile(self, name):
         """Return one valid profile or ``None`` when its path is absent."""
@@ -623,25 +642,29 @@ class WindowsDrivers:
         except (OSError, ValueError):
             return False
 
-    def _assigned_profiles(self, image):
-        """Return the valid profiles whose assignment names ``image``.
+    def _profile_assignments(self):
+        """Map each image name to the valid profiles assigned to it.
 
-        A profile whose image.conf cannot be read is skipped: it deploys
-        nothing, and listings report it.
+        Also return the names of the profiles whose image.conf cannot be
+        read: they deploy nothing, but may name any image.
         """
 
-        assigned = []
+        assigned = {}
+        unreadable = []
         for profile in self.driver_manager.list_profiles():
             try:
-                if self._read_profile_assignment(profile) == image:
-                    assigned.append(profile)
+                image = self._read_profile_assignment(profile)
             except (OSError, ValueError) as error:
                 logger.warning(
-                    "Ignoring the assignment of driver profile %s: %s",
+                    "Cannot read the assignment of driver profile %s: %s",
                     profile["name"],
                     error,
                 )
-        return assigned
+                unreadable.append(profile["name"])
+                continue
+            if image is not None:
+                assigned.setdefault(image, []).append(profile)
+        return assigned, unreadable
 
     def prepare_rename(self, new_name):
         """Check, before this image is renamed, that its driver assignments
@@ -651,7 +674,8 @@ class WindowsDrivers:
         None otherwise; then the rename does not touch /srv/linbo/drivers at
         all. A rename to the same name, which duplicate() does, never
         touches it either. Nothing is changed here. Raise RuntimeError if
-        the assignments could not follow, so the image is not renamed.
+        the assignments could not follow, or if profiles are already
+        assigned to the new name, so the image is not renamed.
         """
 
         old_name = self.image_group.name
@@ -659,8 +683,25 @@ class WindowsDrivers:
             return None
 
         try:
-            if not self._assigned_profiles(old_name):
-                return None
+            assigned, _ = self._profile_assignments()
+        except (OSError, ValueError) as error:
+            raise RuntimeError(
+                f"Cannot rename image {old_name}: its driver profiles cannot "
+                f"be read ({error})."
+            ) from error
+        # Left over from a delete whose cleanup failed, or written by hand:
+        # the renamed image would take these profiles over unnoticed.
+        taken = assigned.get(new_name)
+        if taken:
+            names = ", ".join(profile["name"] for profile in taken)
+            raise RuntimeError(
+                f"Cannot rename image {old_name}: driver profiles {names} are "
+                f"already assigned to {new_name}. Unassign them first."
+            )
+        if not assigned.get(old_name):
+            return None
+
+        try:
             _validated_driver_image(new_name)
             self._validate_driverpostsync_target(
                 Path(self.image_group.path) / f"{new_name}.driverpostsync"
@@ -674,9 +715,7 @@ class WindowsDrivers:
         # The dispatcher of the renamed image is rendered from every profile,
         # as for any assignment: one that cannot be read would stop it after
         # the files have moved.
-        for candidate in sorted(self.driver_manager.base.iterdir()):
-            if candidate.name.startswith("."):
-                continue
+        for candidate in self.driver_manager._profile_candidates():
             try:
                 self.driver_manager.get_profile(candidate.name)
             except (OSError, ValueError, ConfigObjError) as error:
@@ -704,10 +743,11 @@ class WindowsDrivers:
         """
 
         new_name = self.image_group.name
-        pending = []
+        # None until the assigned profiles are known.
+        pending = None
         try:
             with self.driver_manager._mutation():
-                profiles = self._assigned_profiles(old_name)
+                profiles = self._profile_assignments()[0].get(old_name, [])
                 pending = [profile["name"] for profile in profiles]
                 for profile in profiles:
                     self._write_profile_assignment(
@@ -718,7 +758,12 @@ class WindowsDrivers:
                     pending.remove(profile["name"])
                 self._regenerate_driverpostsync()
         except Exception as error:
-            if pending:
+            if pending is None:
+                todo = (
+                    f"Assign every driver profile still assigned to "
+                    f"{old_name} to {new_name}."
+                )
+            elif pending:
                 todo = f"Assign {', '.join(pending)} to {new_name} again."
             else:
                 todo = (
@@ -760,10 +805,12 @@ class WindowsDrivers:
         image = self.image_group.name
         if not os.path.lexists(self.driver_manager.base):
             return []
+        # None until the assigned profiles are known.
         pending = None
         try:
             with self.driver_manager._mutation():
-                profiles = self._assigned_profiles(image)
+                assigned, unreadable = self._profile_assignments()
+                profiles = assigned.get(image, [])
                 pending = [profile["name"] for profile in profiles]
                 for profile in profiles:
                     self._write_profile_assignment(
@@ -773,11 +820,20 @@ class WindowsDrivers:
                     )
                     pending.remove(profile["name"])
         except Exception as error:
-            names = ", ".join(pending) if pending else "the driver profiles assigned to it"
+            if pending is None:
+                todo = f"Unassign every driver profile still assigned to {image}."
+            else:
+                todo = f"Unassign {', '.join(pending)}."
             raise DriverAssignmentError(
                 f"Image {image} was deleted, but driver profiles are still "
-                f"assigned to it ({error}). Unassign {names}."
+                f"assigned to it ({error}). {todo}"
             ) from error
+        if unreadable:
+            raise DriverAssignmentError(
+                f"Image {image} was deleted, but the image.conf of driver "
+                f"profiles {', '.join(unreadable)} cannot be read and may "
+                "still name it. Repair or remove those files."
+            )
         return [profile["name"] for profile in profiles]
 
     def _driverpostsync_path(self):

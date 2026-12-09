@@ -82,7 +82,45 @@ def _break_profile(drivers, name="broken", content="garbage\n"):
     (drivers.base / name / "match.conf").write_text(content)
 
 
+def _diff(images_root, name):
+    image_dir = images_root / name
+    (image_dir / f"{name}.qdiff").touch()
+    (image_dir / f"{name}.qdiff.info").write_text(
+        "timestamp=202612030000\n"
+        f"image={name}.qdiff\n"
+        "imagesize=0\n"
+        "partition=/dev/sda1\n"
+        "partitionsize=0\n"
+    )
+
+
+def _backup(images_root, name, timestamp="202601010000"):
+    backup = images_root / name / "backups" / timestamp
+    backup.mkdir(parents=True)
+    (backup / f"{name}.qcow2").touch()
+    return backup
+
+
+class Switch:
+    """Makes a patched function fail until the test turns it off."""
+
+    def __init__(self, error):
+        self.error = error
+        self.on = True
+
+    def check(self):
+        if self.on:
+            raise self.error
+
+
 HAND_WRITTEN_HOOK = "#!/bin/sh\n# written by the administrator\nreturn 0\n"
+LEGACY_DISPATCHER = (
+    "#!/bin/sh\n"
+    "# =============================================================================\n"
+    "# Auto-generated driverpostsync script for image: {image}\n"
+    f"{drivers_module.DRIVERPOSTSYNC_LEGACY_HEADER}\n"
+    "old content\n"
+)
 
 
 def test_driver_assignment_error_is_exported_and_an_os_error():
@@ -172,6 +210,39 @@ def test_rename_keeps_a_hand_written_hook_it_does_not_own(environment):
     assert _assignment(drivers, "alpha") == "win12"
 
 
+def test_rename_and_duplicate_treat_a_legacy_dispatcher_as_their_own(environment):
+    # Written by the former standalone package, before the first assignment
+    # through this module replaced it.
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11")
+    _assign(drivers, images, "win11", "alpha")
+    hook = images_root / "win11" / "win11.driverpostsync"
+    hook.write_text(LEGACY_DISPATCHER.format(image="win11"))
+    assert WindowsDrivers.owns_driverpostsync(hook)
+
+    images.duplicate("win11", "win11copy")
+    assert _hooks(images_root / "win11copy") == []
+
+    images.rename("win11", "win12")
+    assert _hooks(images_root / "win12") == ["win12.driverpostsync"]
+
+
+def test_remove_stale_driverpostsync_keeps_a_legacy_hook_of_another_image(environment):
+    # The legacy header names the image; one for another image is foreign.
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11")
+    _assign(drivers, images, "win11", "alpha")
+    stale = images_root / "win11" / "win10.driverpostsync"
+    stale.write_text(LEGACY_DISPATCHER.format(image="win9"))
+
+    images.groups["win11"].windows_drivers.remove_stale_driverpostsync("win10")
+
+    assert stale.exists()
+    stale.write_text(LEGACY_DISPATCHER.format(image="win10"))
+    images.groups["win11"].windows_drivers.remove_stale_driverpostsync("win10")
+    assert not stale.exists()
+
+
 def test_rename_is_refused_before_any_change_if_a_profile_cannot_be_read(environment):
     images_root, drivers, _ = environment
     images = _images(environment, "win11")
@@ -231,9 +302,12 @@ def test_rename_reports_a_failed_dispatcher_and_keeps_the_rename(environment, mo
     images_root, drivers, _ = environment
     images = _images(environment, "win11")
     _assign(drivers, images, "win11", "alpha")
+    regenerate = WindowsDrivers._regenerate_driverpostsync
+    switch = Switch(OSError("disk full"))
 
     def fail(self):
-        raise OSError("disk full")
+        switch.check()
+        return regenerate(self)
 
     monkeypatch.setattr(WindowsDrivers, "_regenerate_driverpostsync", fail)
 
@@ -247,17 +321,71 @@ def test_rename_reports_a_failed_dispatcher_and_keeps_the_rename(environment, mo
     assert sorted(path.name for path in images_root.iterdir()) == ["win12"]
     assert "win12" in images.groups and "win11" not in images.groups
     assert _assignment(drivers, "alpha") == "win12"
+    # The dispatcher written under the old name went with the folder, and
+    # no client sources it under that name.
+    assert _hooks(images_root / "win12") == []
+
+    # What the message asks for.
+    switch.on = False
+    images.assign_driver_profile("alpha", "win12")
+
+    assert _dispatcher_lines(images_root / "win12" / "win12.driverpostsync") == [
+        "# Image: win12",
+        'linbo_driverpostsync "win12" "alpha"',
+    ]
+
+
+def test_rename_says_what_is_left_if_no_assignment_moved(environment, monkeypatch):
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11", "win10")
+    _assign(drivers, images, "win11", "alpha", "beta")
+    _assign(drivers, images, "win10", "gamma")
+    win10_dispatcher = (images_root / "win10" / "win10.driverpostsync").read_text()
+    mutation = LinboDriverManager._mutation
+    switch = Switch(OSError("lock not available"))
+
+    def fail(self):
+        switch.check()
+        return mutation(self)
+
+    monkeypatch.setattr(LinboDriverManager, "_mutation", fail)
+
+    with pytest.raises(
+        DriverAssignmentError,
+        match=r"lock not available\)\. Assign every driver profile still assigned to win11 to win12\.$",
+    ):
+        images.rename("win11", "win12")
+
+    assert _assignment(drivers, "alpha") == "win11"
+    assert _assignment(drivers, "beta") == "win11"
+    assert _assignment(drivers, "gamma") == "win10"
+    assert _hooks(images_root / "win12") == []
+    assert (images_root / "win10" / "win10.driverpostsync").read_text() == win10_dispatcher
+
+    switch.on = False
+    for profile in ("alpha", "beta"):
+        assert images.get_driver_profile_image(profile) == "win11"
+        images.assign_driver_profile(profile, "win12")
+
+    assert images.get_image_driver_profiles("win12") == ["alpha", "beta"]
+    assert _dispatcher_lines(images_root / "win12" / "win12.driverpostsync")[1] == (
+        'linbo_driverpostsync "win12" "alpha" "beta"'
+    )
+    assert (images_root / "win10" / "win10.driverpostsync").read_text() == win10_dispatcher
 
 
 def test_rename_names_the_profiles_it_could_not_move(environment, monkeypatch):
     images_root, drivers, _ = environment
-    images = _images(environment, "win11")
+    images = _images(environment, "win11", "win10")
     _assign(drivers, images, "win11", "alpha", "beta", "gamma")
+    _assign(drivers, images, "win10", "delta")
+    win10_dispatcher = (images_root / "win10" / "win10.driverpostsync").read_text()
     original = WindowsDrivers._write_profile_assignment
+    switch = Switch(OSError("read-only file system"))
 
     def fail_for_beta(driver_manager, profile, image):
         if profile["name"] == "beta":
-            raise OSError("read-only file system")
+            switch.check()
         original(driver_manager, profile, image)
 
     monkeypatch.setattr(WindowsDrivers, "_write_profile_assignment", staticmethod(fail_for_beta))
@@ -267,7 +395,101 @@ def test_rename_names_the_profiles_it_could_not_move(environment, monkeypatch):
 
     assert _assignment(drivers, "alpha") == "win12"
     assert _assignment(drivers, "beta") == "win11"
+    assert _assignment(drivers, "gamma") == "win11"
     assert "win12" in images.groups
+    # The other image keeps its profile and its dispatcher.
+    assert _assignment(drivers, "delta") == "win10"
+    assert (images_root / "win10" / "win10.driverpostsync").read_text() == win10_dispatcher
+    assert _hooks(images_root / "win12") == []
+
+    switch.on = False
+    images.assign_driver_profile("beta", "win12")
+    images.assign_driver_profile("gamma", "win12")
+
+    assert _dispatcher_lines(images_root / "win12" / "win12.driverpostsync")[1] == (
+        'linbo_driverpostsync "win12" "alpha" "beta" "gamma"'
+    )
+    assert _assignment(drivers, "delta") == "win10"
+
+
+def test_a_failed_reload_does_not_hide_why_the_rename_failed(environment, monkeypatch):
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11")
+    _assign(drivers, images, "win11", "alpha")
+
+    def fail(self):
+        raise OSError("disk full")
+
+    def broken_reload(self, name):
+        raise ValueError("unparsable info file")
+
+    monkeypatch.setattr(WindowsDrivers, "_regenerate_driverpostsync", fail)
+    monkeypatch.setattr(LinboImageManager, "_new_group", broken_reload)
+
+    with pytest.raises(DriverAssignmentError, match="disk full"):
+        images.rename("win11", "win12")
+
+    assert "win11" not in images.groups
+    assert images.groups["win12"].name == "win12"
+
+
+def test_rename_is_refused_if_profiles_are_assigned_to_the_new_name(environment):
+    # Left over from an earlier delete, or written by hand. The image being
+    # renamed has no profiles, so nothing else would look at drivers.
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11")
+    drivers.create_profile("stale", "Vendor", "stale")
+    (drivers.base / "stale" / "image.conf").write_text("[image]\nname = win12\n")
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"driver profiles stale are already assigned to win12\. Unassign them first\.",
+    ):
+        images.rename("win11", "win12")
+
+    assert sorted(path.name for path in images_root.iterdir()) == ["win11"]
+    assert _assignment(drivers, "stale") == "win12"
+
+    images.unassign_driver_profile("stale")
+    images.rename("win11", "win12")
+
+    assert sorted(path.name for path in images_root.iterdir()) == ["win12"]
+    assert images.get_image_driver_profiles("win12") == []
+    assert _hooks(images_root / "win12") == []
+
+
+def test_a_file_next_to_the_profiles_does_not_block_a_rename(environment):
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11")
+    _assign(drivers, images, "win11", "alpha")
+    (drivers.base / "README.txt").write_text("notes of the administrator\n")
+
+    images.rename("win11", "win12")
+
+    assert _dispatcher_lines(images_root / "win12" / "win12.driverpostsync")[1] == (
+        'linbo_driverpostsync "win12" "alpha"'
+    )
+    assert [profile["name"] for profile in drivers.list_profiles(strict=True)] == ["alpha"]
+
+
+def test_rename_with_backups_and_a_differential_image_moves_the_assignments(environment):
+    images_root, drivers, _ = environment
+    _image(images_root, "win11")
+    _diff(images_root, "win11")
+    _backup(images_root, "win11")
+    images = _images(environment)
+    assert images.groups["win11"].diff_image is not None
+    assert len(images.groups["win11"].backups) == 1
+    _assign(drivers, images, "win11", "alpha")
+
+    images.rename("win11", "win12")
+
+    image_dir = images_root / "win12"
+    assert (image_dir / "win12.qdiff").exists()
+    assert (image_dir / "backups" / "202601010000" / "win12.qcow2").exists()
+    assert _assignment(drivers, "alpha") == "win12"
+    assert _hooks(image_dir) == ["win12.driverpostsync"]
+    assert images.groups["win12"].diff_image is not None
 
 
 def test_group_rename_to_its_own_name_keeps_the_dispatcher(environment):
@@ -283,6 +505,11 @@ def test_group_rename_to_its_own_name_keeps_the_dispatcher(environment):
 
     assert hook.read_text() == dispatcher
     assert _assignment(drivers, "alpha") == "win11"
+
+    images.rename("win11", "win11")
+
+    assert "win11" in images.groups
+    assert hook.read_text() == dispatcher
 
 
 # --- duplicate ------------------------------------------------------------
@@ -328,6 +555,17 @@ def test_duplicate_leaves_stale_dispatchers_of_other_images_behind(environment):
     images.duplicate("win11", "win11copy")
 
     assert _hooks(images_root / "win11copy") == []
+
+
+def test_duplicate_leaves_a_dispatcher_being_published_behind(environment):
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11")
+    _assign(drivers, images, "win11", "alpha")
+    (images_root / "win11" / ".win11.driverpostsync.k2j4x8.tmp").write_text("half written")
+
+    images.duplicate("win11", "win11copy")
+
+    assert sorted(path.name for path in (images_root / "win11copy").iterdir() if path.name.startswith(".")) == []
 
 
 def test_duplicate_copies_a_hand_written_hook_like_a_postsync(environment):
@@ -412,19 +650,100 @@ def test_delete_without_driver_profiles_does_not_create_the_driver_base(environm
 
 def test_delete_reports_profiles_it_could_not_unassign(environment, monkeypatch):
     images_root, drivers, _ = environment
-    images = _images(environment, "win11")
-    _assign(drivers, images, "win11", "alpha")
+    images = _images(environment, "win11", "win10")
+    _assign(drivers, images, "win11", "alpha", "beta")
+    _assign(drivers, images, "win10", "gamma")
+    win10_dispatcher = (images_root / "win10" / "win10.driverpostsync").read_text()
+    original = WindowsDrivers._write_profile_assignment
+    switch = Switch(OSError("read-only file system"))
 
-    def fail(driver_manager, profile, image):
-        raise OSError("read-only file system")
+    def fail_for_beta(driver_manager, profile, image):
+        if profile["name"] == "beta":
+            switch.check()
+        original(driver_manager, profile, image)
 
-    monkeypatch.setattr(WindowsDrivers, "_write_profile_assignment", staticmethod(fail))
+    monkeypatch.setattr(WindowsDrivers, "_write_profile_assignment", staticmethod(fail_for_beta))
 
-    with pytest.raises(DriverAssignmentError, match=r"Image win11 was deleted.*Unassign alpha\."):
+    with pytest.raises(DriverAssignmentError, match=r"Image win11 was deleted.*Unassign beta\.$"):
         images.delete("win11")
 
     assert not (images_root / "win11").exists()
     assert "win11" not in images.groups
+    assert _assignment(drivers, "alpha") is None
+    assert _assignment(drivers, "beta") == "win11"
+    assert _assignment(drivers, "gamma") == "win10"
+    assert (images_root / "win10" / "win10.driverpostsync").read_text() == win10_dispatcher
+
+    switch.on = False
+    images.unassign_driver_profile("beta")
+
+    assert _assignment(drivers, "beta") is None
+    assert (images_root / "win10" / "win10.driverpostsync").read_text() == win10_dispatcher
+
+
+def test_delete_says_what_is_left_if_no_assignment_was_removed(environment, monkeypatch):
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11")
+    _assign(drivers, images, "win11", "alpha")
+    mutation = LinboDriverManager._mutation
+    switch = Switch(OSError("lock not available"))
+
+    def fail(self):
+        switch.check()
+        return mutation(self)
+
+    monkeypatch.setattr(LinboDriverManager, "_mutation", fail)
+
+    with pytest.raises(
+        DriverAssignmentError,
+        match=r"lock not available\)\. Unassign every driver profile still assigned to win11\.$",
+    ):
+        images.delete("win11")
+
+    assert "win11" not in images.groups
+    switch.on = False
+    assert images.get_driver_profile_image("alpha") == "win11"
+    images.unassign_driver_profile("alpha")
+    assert _assignment(drivers, "alpha") is None
+
+
+def test_delete_reports_a_profile_whose_assignment_cannot_be_read(environment):
+    images_root, drivers, _ = environment
+    images = _images(environment, "win11")
+    _assign(drivers, images, "win11", "alpha", "beta")
+    (drivers.base / "beta" / "image.conf").write_text("garbage\n")
+
+    with pytest.raises(
+        DriverAssignmentError,
+        match=r"image\.conf of driver profiles beta cannot be read and may still name it",
+    ):
+        images.delete("win11")
+
+    assert not (images_root / "win11").exists()
+    assert "win11" not in images.groups
+    assert _assignment(drivers, "alpha") is None
+
+    # What the message asks for.
+    (drivers.base / "beta" / "image.conf").unlink()
+    _image(images_root, "win11")
+    images.list()
+    assert images.get_image_driver_profiles("win11") == []
+
+
+def test_deleting_the_differential_image_keeps_the_assignments(environment):
+    images_root, drivers, _ = environment
+    _image(images_root, "win11")
+    _diff(images_root, "win11")
+    images = _images(environment)
+    _assign(drivers, images, "win11", "alpha")
+    assert images.groups["win11"].diff_image is not None
+
+    images.delete("win11", diff=True)
+
+    assert not (images_root / "win11" / "win11.qdiff").exists()
+    assert (images_root / "win11" / "win11.qcow2").exists()
+    assert _assignment(drivers, "alpha") == "win11"
+    assert _hooks(images_root / "win11") == ["win11.driverpostsync"]
 
 
 def test_deleting_a_backup_keeps_the_assignments(environment):

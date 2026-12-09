@@ -536,9 +536,13 @@ class LinboImageGroup:
 
         # Last: the image is complete under its new name, so a failure here
         # only leaves the driver assignments to be redone.
-        if drivers_from is not None:
-            self.windows_drivers.finish_rename(drivers_from)
-        self.windows_drivers.remove_stale_driverpostsync(old_name)
+        try:
+            if drivers_from is not None:
+                self.windows_drivers.finish_rename(drivers_from)
+        finally:
+            # Also when the assignments could not follow: no client sources
+            # the dispatcher under the old name any more.
+            self.windows_drivers.remove_stale_driverpostsync(old_name)
 
     def delete(self):
         """
@@ -747,11 +751,21 @@ class LinboImageManager:
             image_group = self.groups[group]
             try:
                 image_group.rename(new_name)
-            finally:
-                # Also after a DriverAssignmentError: the image has moved.
+            except Exception:
+                # The image may have moved before the error, as after a
+                # DriverAssignmentError. Keep the listing in step, without
+                # letting a reload error replace the one the caller needs.
                 if image_group.name != group:
-                    self.groups[new_name] = self._new_group(new_name)
                     del self.groups[group]
+                    try:
+                        self.groups[new_name] = self._new_group(new_name)
+                    except Exception as error:
+                        logger.error(f"Cannot reload image group {new_name} after its rename: {error}")
+                        self.groups[new_name] = image_group
+                raise
+            if image_group.name != group:
+                self.groups[new_name] = self._new_group(new_name)
+                del self.groups[group]
 
     def duplicate(self, group, new_name):
         """
@@ -787,6 +801,12 @@ class LinboImageManager:
                     or (
                         name.endswith('.driverpostsync')
                         and _WindowsDrivers.owns_driverpostsync(os.path.join(src, name))
+                    )
+                    # A dispatcher being published at this moment.
+                    or (
+                        name.startswith('.')
+                        and '.driverpostsync.' in name
+                        and name.endswith('.tmp')
                     )
                 }
 
